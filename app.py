@@ -86,17 +86,36 @@ def db():
     conn.row_factory = sqlite3.Row
     return conn
 
+
 def init_db():
     with db() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS messages (
             message_id TEXT PRIMARY KEY, sender TEXT, body TEXT, created_at TEXT)""")
+
         c.execute("""CREATE TABLE IF NOT EXISTS sessions (
             phone TEXT PRIMARY KEY, state TEXT, data TEXT, updated_at TEXT)""")
+
         c.execute("""CREATE TABLE IF NOT EXISTS appointment_requests (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT, patient_name TEXT,
-            reason TEXT, preferred_datetime TEXT, notes TEXT, status TEXT DEFAULT 'pending',
-            created_at TEXT)""")
-init_db()
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            phone TEXT,
+            patient_name TEXT,
+            doctor TEXT,
+            reason TEXT,
+            preferred_datetime TEXT,
+            notes TEXT,
+            status TEXT DEFAULT 'pending',
+            created_at TEXT
+        )""")
+
+        # Safely upgrade an existing database
+        columns = {
+            row["name"] for row in
+            c.execute("PRAGMA table_info(appointment_requests)").fetchall()
+        }
+
+        if "doctor" not in columns:
+            c.execute("ALTER TABLE appointment_requests ADD COLUMN doctor TEXT")
+
 
 def already_seen(message_id: str) -> bool:
     with db() as c:
@@ -155,21 +174,28 @@ def notify_staff(subject: str, body: str):
             server.login(SMTP_USER, SMTP_PASSWORD)
         server.send_message(msg)
 
+
 def save_appointment(phone: str, data: dict):
     with db() as c:
         cur = c.execute("""INSERT INTO appointment_requests
-            (phone,patient_name,reason,preferred_datetime,notes,created_at)
-            VALUES(?,?,?,?,?,?)""",
-            (phone, data.get("name",""), data.get("reason",""),
-             data.get("when",""), data.get("notes",""),
-             datetime.now(timezone.utc).isoformat()))
+            (phone, patient_name, doctor, reason,
+             preferred_datetime, notes, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                phone,
+                data.get("name", ""),
+                data.get("doctor", ""),
+                "Appointment request",
+                data.get("date", ""),
+                "",
+                "pending",
+                datetime.now(timezone.utc).isoformat()
+            ))
+
         request_id = cur.lastrowid
-    # Keep the notification minimal; avoid unnecessary clinical details.
-    notify_staff(f"New appointment request #{request_id}",
-        f"Request #{request_id}\nPatient: {data.get('name','')}\nWhatsApp: {phone}\n"
-        f"Preferred date/time: {data.get('when','')}\nReason (brief): {data.get('reason','')}\n"
-        "Status: Pending receptionist confirmation.")
+
     return request_id
+
 
 def appointment_flow(phone: str, text: str):
     state, data = get_session(phone)
