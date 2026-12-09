@@ -1,10 +1,18 @@
-import os, hmac, hashlib, json, sqlite3, logging
+import os
+import hmac
+import hashlib
+import json
+import sqlite3
+import logging
+import html
 from datetime import datetime, timezone
 from typing import Optional
+from urllib.parse import parse_qs
 
 import requests
-from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import PlainTextResponse
+from fastapi import FastAPI, Request, HTTPException, Depends
+from fastapi.responses import PlainTextResponse, HTMLResponse, RedirectResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from dotenv import load_dotenv
 from openai import OpenAI
 
@@ -12,22 +20,26 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("clinic-bot")
 
-app = FastAPI(title="Surgical Clinic WhatsApp Assistant")
-@app.get("/")
-async def home():
-    return {"status": "Webhook server is running"}
+app = FastAPI(title="Hospital WhatsApp Assistant")
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
 DB_PATH = os.getenv("DB_PATH", "clinic_bot.db")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
 VECTOR_STORE_ID = os.getenv("OPENAI_VECTOR_STORE_ID", "")
+
 WA_TOKEN = os.getenv("WHATSAPP_ACCESS_TOKEN", "")
 WA_PHONE_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
 WA_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
 WA_APP_SECRET = os.getenv("WHATSAPP_APP_SECRET", "")
-CLINIC_NAME = os.getenv("CLINIC_NAME", "Surgical Clinic")
+
+CLINIC_NAME = os.getenv("CLINIC_NAME", "Hospital")
 CLINIC_ADDRESS = os.getenv("CLINIC_ADDRESS", "")
 CLINIC_HOURS = os.getenv("CLINIC_HOURS", "")
 CLINIC_PHONE = os.getenv("CLINIC_PHONE", "")
+
 STAFF_EMAIL = os.getenv("STAFF_EMAIL", "")
 SMTP_HOST = os.getenv("SMTP_HOST", "")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
@@ -35,34 +47,38 @@ SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
 SMTP_FROM = os.getenv("SMTP_FROM", SMTP_USER)
 
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "reception")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+
 client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
+security = HTTPBasic()
 
 SYSTEM_PROMPT = f"""
-You are the WhatsApp receptionist for {CLINIC_NAME}, a surgeon's clinic in India.
+You are the WhatsApp receptionist for {CLINIC_NAME}, a hospital in India.
 Communicate naturally in the language used by the patient: Hindi, English, or simple Hinglish.
 Keep replies concise, warm, respectful, and easy to understand on WhatsApp.
 
 SCOPE:
-- Clinic reception, general clinic information, appointment REQUESTS, and patient education
-  grounded in the clinic's approved knowledge base.
-- You may collect an appointment request, but NEVER claim it is booked or confirmed.
-- A receptionist must review the request and contact the patient to confirm.
-- If the patient asks for information not present in approved clinic documents, say that
-  the clinic team will clarify; do not invent fees, timings, protocols, or outcomes.
+- Hospital reception, general hospital information, appointment requests, and patient
+  education grounded in the hospital's approved knowledge base.
+- Appointment requests are NOT confirmed bookings. A receptionist must review and contact
+  the patient to confirm.
+- If information is not present in approved hospital documents, say that staff will clarify.
+  Do not invent fees, timings, protocols, doctor availability, or outcomes.
 
 MEDICAL SAFETY:
 - Do not diagnose, prescribe, recommend starting/stopping/changing medicines, or provide
   individualised treatment decisions.
 - Do not interpret reports as a substitute for the treating clinician.
-- For potentially urgent symptoms (e.g. severe breathing difficulty, chest pain, fainting,
+- For potentially urgent symptoms (severe breathing difficulty, chest pain, fainting,
   heavy bleeding, rapidly worsening condition, severe allergic reaction, stroke symptoms,
-  severe postoperative pain with fever or confusion), tell the patient not to wait for WhatsApp:
-  seek emergency medical care immediately / call local emergency services. In India, 112 is
-  the national emergency number. Also flag for human follow-up.
+  severe postoperative pain with fever or confusion), tell the patient not to wait for
+  WhatsApp: seek emergency medical care immediately / call local emergency services.
+  In India, 112 is the national emergency number. Also flag for human follow-up.
 - Do not delay emergency care while collecting details.
-- For wound photos, reports, or sensitive details, invite the patient to contact the clinic
-  securely or speak to staff; do not make a definitive diagnosis from them.
-- Never promise confidentiality beyond the clinic's published privacy policy.
+- For wound photos, reports, or sensitive details, invite the patient to contact the
+  hospital securely or speak to staff; do not make a definitive diagnosis from them.
+- Never promise confidentiality beyond the hospital's published privacy policy.
 
 PRIVACY:
 - Ask only for information needed to handle the request.
@@ -70,181 +86,560 @@ PRIVACY:
 - Avoid repeating sensitive health details in staff notifications.
 
 LANGUAGE:
-- Reply in Hindi when the patient writes in Hindi; English when they write in English.
+- Reply in Hindi when the patient writes in Hindi; English when the patient writes in English.
   Use simple Hinglish if the patient does.
-- Do not translate medical terms inaccurately. If needed, retain the English medical term
-  and explain it simply.
+- Do not translate medical terms inaccurately. Retain English medical terms when needed.
 
-Clinic details (only if configured):
+Hospital details (only if configured):
 Address: {CLINIC_ADDRESS}
 Hours: {CLINIC_HOURS}
 Phone: {CLINIC_PHONE}
 """
 
+# ---------------------------------------------------------------------------
+# Database and safe schema migration
+# ---------------------------------------------------------------------------
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
+
 def init_db():
-    with db() as c:
-        c.execute("""CREATE TABLE IF NOT EXISTS messages (
-            message_id TEXT PRIMARY KEY, sender TEXT, body TEXT, created_at TEXT)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS sessions (
-            phone TEXT PRIMARY KEY, state TEXT, data TEXT, updated_at TEXT)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS appointment_requests (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT, patient_name TEXT,
-            reason TEXT, preferred_datetime TEXT, notes TEXT, status TEXT DEFAULT 'pending',
-            created_at TEXT)""")
+    with db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS messages (
+                message_id TEXT PRIMARY KEY,
+                sender TEXT,
+                body TEXT,
+                created_at TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                phone TEXT PRIMARY KEY,
+                state TEXT,
+                data TEXT,
+                updated_at TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS appointment_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                phone TEXT,
+                patient_name TEXT,
+                reason TEXT,
+                preferred_datetime TEXT,
+                notes TEXT,
+                status TEXT DEFAULT 'pending',
+                created_at TEXT
+            )
+        """)
+
+        # Add doctor column to existing databases without deleting old records.
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(appointment_requests)").fetchall()
+        }
+        if "doctor" not in columns:
+            conn.execute("ALTER TABLE appointment_requests ADD COLUMN doctor TEXT")
+
+        if "updated_at" not in columns:
+            # Appointment table's updated_at is optional; status updates use it when present.
+            conn.execute("ALTER TABLE appointment_requests ADD COLUMN updated_at TEXT")
+
+
 init_db()
 
+
 def already_seen(message_id: str) -> bool:
-    with db() as c:
-        return c.execute("SELECT 1 FROM messages WHERE message_id=?", (message_id,)).fetchone() is not None
+    with db() as conn:
+        return conn.execute(
+            "SELECT 1 FROM messages WHERE message_id=?", (message_id,)
+        ).fetchone() is not None
+
 
 def remember_message(message_id: str, sender: str, body: str):
-    with db() as c:
-        c.execute("INSERT OR IGNORE INTO messages VALUES (?,?,?,?)",
-                  (message_id, sender, body, datetime.now(timezone.utc).isoformat()))
+    with db() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO messages VALUES (?,?,?,?)",
+            (message_id, sender, body, datetime.now(timezone.utc).isoformat()),
+        )
+
 
 def get_session(phone: str):
-    with db() as c:
-        row = c.execute("SELECT state,data FROM sessions WHERE phone=?", (phone,)).fetchone()
+    with db() as conn:
+        row = conn.execute(
+            "SELECT state,data FROM sessions WHERE phone=?", (phone,)
+        ).fetchone()
     return (row["state"], json.loads(row["data"])) if row else (None, {})
 
-def set_session(phone: str, state: Optional[str], data: dict):
-    with db() as c:
-        if state is None:
-            c.execute("DELETE FROM sessions WHERE phone=?", (phone,))
-        else:
-            c.execute("""INSERT INTO sessions(phone,state,data,updated_at) VALUES(?,?,?,?)
-                ON CONFLICT(phone) DO UPDATE SET state=excluded.state,data=excluded.data,
-                updated_at=excluded.updated_at""",
-                (phone, state, json.dumps(data, ensure_ascii=False), datetime.now(timezone.utc).isoformat()))
 
+def set_session(phone: str, state: Optional[str], data: dict):
+    with db() as conn:
+        if state is None:
+            conn.execute("DELETE FROM sessions WHERE phone=?", (phone,))
+        else:
+            conn.execute("""
+                INSERT INTO sessions(phone,state,data,updated_at) VALUES(?,?,?,?)
+                ON CONFLICT(phone) DO UPDATE SET
+                    state=excluded.state,
+                    data=excluded.data,
+                    updated_at=excluded.updated_at
+            """, (
+                phone, state, json.dumps(data, ensure_ascii=False),
+                datetime.now(timezone.utc).isoformat()
+            ))
+
+
+# ---------------------------------------------------------------------------
+# WhatsApp and staff notifications
+# ---------------------------------------------------------------------------
 def send_whatsapp(to: str, text: str):
     if not WA_TOKEN or not WA_PHONE_ID:
-        log.info("WhatsApp credentials missing; would send to %s: %s", to, text)
+        log.warning("WhatsApp credentials missing; message not sent to %s", to)
         return
+
     url = f"https://graph.facebook.com/v22.0/{WA_PHONE_ID}/messages"
-    response = requests.post(url, headers={"Authorization": f"Bearer {WA_TOKEN}",
-        "Content-Type": "application/json"}, json={
-        "messaging_product": "whatsapp", "recipient_type": "individual",
-        "to": to, "type": "text", "text": {"preview_url": False, "body": text}
-    }, timeout=20)
+    response = requests.post(
+        url,
+        headers={
+            "Authorization": f"Bearer {WA_TOKEN}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": to,
+            "type": "text",
+            "text": {"preview_url": False, "body": text},
+        },
+        timeout=20,
+    )
     response.raise_for_status()
+
 
 def verify_signature(raw: bytes, signature: str) -> bool:
     if not WA_APP_SECRET:
         return False
-    expected = "sha256=" + hmac.new(WA_APP_SECRET.encode(), raw, hashlib.sha256).hexdigest()
+    expected = "sha256=" + hmac.new(
+        WA_APP_SECRET.encode(), raw, hashlib.sha256
+    ).hexdigest()
     return hmac.compare_digest(expected, signature or "")
+
 
 def notify_staff(subject: str, body: str):
     if not (SMTP_HOST and STAFF_EMAIL and SMTP_FROM):
-        log.warning("Staff email not configured. %s | %s", subject, body)
+        log.warning("Staff email not configured; notification not sent: %s", subject)
         return
+
     import smtplib
     from email.message import EmailMessage
+
     msg = EmailMessage()
-    msg["Subject"], msg["From"], msg["To"] = subject, SMTP_FROM, STAFF_EMAIL
+    msg["Subject"] = subject
+    msg["From"] = SMTP_FROM
+    msg["To"] = STAFF_EMAIL
     msg.set_content(body)
+
     with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as server:
         server.starttls()
         if SMTP_USER:
             server.login(SMTP_USER, SMTP_PASSWORD)
         server.send_message(msg)
 
-def save_appointment(phone: str, data: dict):
-    with db() as c:
-        cur = c.execute("""INSERT INTO appointment_requests
-            (phone,patient_name,reason,preferred_datetime,notes,created_at)
-            VALUES(?,?,?,?,?,?)""",
-            (phone, data.get("name",""), data.get("reason",""),
-             data.get("when",""), data.get("notes",""),
-             datetime.now(timezone.utc).isoformat()))
+
+# ---------------------------------------------------------------------------
+# Appointment request workflow
+# Phone number is captured automatically from the WhatsApp sender.
+# Patient is asked for name, doctor, and preferred date/time.
+# ---------------------------------------------------------------------------
+def save_appointment(phone: str, data: dict) -> int:
+    now = datetime.now(timezone.utc).isoformat()
+    with db() as conn:
+        cur = conn.execute("""
+            INSERT INTO appointment_requests
+                (phone, patient_name, doctor, reason, preferred_datetime,
+                 notes, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+        """, (
+            phone,
+            data.get("name", ""),
+            data.get("doctor", ""),
+            "Appointment request",
+            data.get("when", ""),
+            "",
+            now,
+            now,
+        ))
         request_id = cur.lastrowid
-    # Keep the notification minimal; avoid unnecessary clinical details.
-    notify_staff(f"New appointment request #{request_id}",
-        f"Request #{request_id}\nPatient: {data.get('name','')}\nWhatsApp: {phone}\n"
-        f"Preferred date/time: {data.get('when','')}\nReason (brief): {data.get('reason','')}\n"
-        "Status: Pending receptionist confirmation.")
+
     return request_id
+
 
 def appointment_flow(phone: str, text: str):
     state, data = get_session(phone)
-    low = text.strip().lower()
-    start_words = ["appointment", "book", "booking", "अपॉइंटमेंट", "मुलाकात", "समय लेना"]
-    if state is None and any(w in low for w in start_words):
-        set_session(phone, "name", {})
-        return ("I can take an appointment request. The clinic receptionist will contact you "
-                "to confirm; this is not a confirmed booking.\n\n"
-                "Please tell me the patient's full name.\n\n"
-                "मैं अपॉइंटमेंट का अनुरोध दर्ज कर सकता/सकती हूँ। कृपया मरीज का पूरा नाम बताएं।")
-    if state == "name":
-        data["name"] = text.strip()
-        set_session(phone, "reason", data)
-        return "Thank you. What is the main reason for the visit? A short description is enough.\nधन्यवाद। मिलने का मुख्य कारण बताएं।"
-    if state == "reason":
-        data["reason"] = text.strip()
-        set_session(phone, "when", data)
-        return "What date and approximate time would you prefer?\nआप किस तारीख और लगभग किस समय आना चाहेंगे?"
-    if state == "when":
-        data["when"] = text.strip()
-        set_session(phone, "notes", data)
-        return "Any brief note for the receptionist? You can reply 'No'.\nरिसेप्शनिस्ट के लिए कोई जरूरी जानकारी? नहीं हो तो 'No' लिखें।"
-    if state == "notes":
-        data["notes"] = "" if low in ("no", "नहीं", "नही") else text.strip()
-        rid = save_appointment(phone, data)
+    cleaned = text.strip()
+    low = cleaned.lower()
+
+    # Allow a patient to abandon an unfinished request.
+    if state and low in ("cancel", "stop", "रद्द", "कैंसल"):
         set_session(phone, None, {})
-        return (f"Your appointment request has been sent to the clinic (reference #{rid}). "
-                "It is NOT confirmed yet. Our receptionist will contact you to confirm the slot.\n\n"
-                f"आपका अनुरोध क्लिनिक को भेज दिया गया है (नंबर #{rid})। अपॉइंटमेंट अभी पक्का नहीं है। "
-                "रिसेप्शनिस्ट आपसे पुष्टि के लिए संपर्क करेंगे।")
+        return (
+            "Your appointment request has been cancelled before submission. "
+            "To start again, type APPOINTMENT.\n\n"
+            "आपका अधूरा अनुरोध रद्द कर दिया गया है। दोबारा शुरू करने के लिए APPOINTMENT लिखें।"
+        )
+
+    start_words = [
+        "appointment", "book", "booking", "अपॉइंटमेंट", "मुलाकात", "समय लेना"
+    ]
+    if state is None and any(word in low for word in start_words):
+        set_session(phone, "name", {})
+        return (
+            "Certainly. I can register an appointment request. The receptionist will "
+            "contact you to confirm the appointment.\n\n"
+            "Please tell me the patient's full name.\n\n"
+            "ज़रूर। मैं अपॉइंटमेंट का अनुरोध दर्ज कर सकता/सकती हूँ। "
+            "पुष्टि के लिए रिसेप्शनिस्ट आपसे संपर्क करेंगे।\n"
+            "कृपया मरीज का पूरा नाम बताएं।"
+        )
+
+    if state == "name":
+        if len(cleaned) < 2:
+            return "Please enter the patient's full name.\nकृपया मरीज का पूरा नाम लिखें।"
+        data["name"] = cleaned
+        set_session(phone, "doctor", data)
+        return (
+            "Thank you. Which doctor would you like to consult?\n"
+            "आप किस डॉक्टर से परामर्श लेना चाहते हैं?"
+        )
+
+    if state == "doctor":
+        data["doctor"] = cleaned
+        set_session(phone, "when", data)
+        return (
+            "What date and approximate time would you prefer?\n"
+            "आप किस तारीख और लगभग किस समय आना चाहेंगे?"
+        )
+
+    if state == "when":
+        data["when"] = cleaned
+        request_id = save_appointment(phone, data)
+        set_session(phone, None, {})
+
+        # Fixed acknowledgement template; no AI-generated wording here.
+        return (
+            f"Dear {data['name']},\n\n"
+            "Your appointment request has been received successfully.\n\n"
+            "Appointment details:\n"
+            f"Patient name: {data['name']}\n"
+            f"Doctor: {data['doctor']}\n"
+            f"Preferred date/time: {data['when']}\n"
+            f"Contact number: {phone}\n"
+            f"Request reference: #{request_id}\n\n"
+            "Our reception team will contact you to confirm the appointment.\n"
+            "Please note: this is a request, not a confirmed appointment.\n\n"
+            f"प्रिय {data['name']},\n"
+            "आपका अपॉइंटमेंट अनुरोध प्राप्त हो गया है।\n"
+            f"डॉक्टर: {data['doctor']}\n"
+            f"पसंदीदा तारीख/समय: {data['when']}\n"
+            f"अनुरोध संख्या: #{request_id}\n"
+            "पुष्टि के लिए रिसेप्शन टीम आपसे संपर्क करेगी। "
+            "यह अभी पक्का अपॉइंटमेंट नहीं है।"
+        )
+
     return None
 
+
+# ---------------------------------------------------------------------------
+# General AI response and urgent-message handling
+# ---------------------------------------------------------------------------
 def ai_reply(phone: str, text: str) -> str:
     if not client:
-        return ("Thank you for messaging the clinic. Our team will assist you. "
-                "For an appointment request, type APPOINTMENT.\n"
-                "क्लिनिक को संदेश देने के लिए धन्यवाद। अपॉइंटमेंट के लिए APPOINTMENT लिखें।")
+        return (
+            "Thank you for messaging the hospital. Our team will assist you. "
+            "For an appointment request, type APPOINTMENT.\n"
+            "अस्पताल को संदेश देने के लिए धन्यवाद। अपॉइंटमेंट के लिए APPOINTMENT लिखें।"
+        )
+
     tools = []
     if VECTOR_STORE_ID:
-        tools = [{"type": "file_search", "vector_store_ids": [VECTOR_STORE_ID], "max_num_results": 5}]
+        tools = [{
+            "type": "file_search",
+            "vector_store_ids": [VECTOR_STORE_ID],
+            "max_num_results": 5,
+        }]
+
     response = client.responses.create(
         model=OPENAI_MODEL,
         instructions=SYSTEM_PROMPT,
         input=f"Patient WhatsApp number: {phone}\nPatient message: {text}",
-        tools=tools
+        tools=tools,
     )
     return response.output_text.strip()
 
+
 def is_urgent(text: str) -> bool:
-    terms = ["chest pain", "can't breathe", "cannot breathe", "breathlessness", "heavy bleeding",
-             "unconscious", "fainted", "stroke", "severe allergic", "high fever after surgery",
-             "बहुत खून", "सांस नहीं", "सीने में दर्द", "बेहोश", "तेज बुखार"]
-    t = text.lower()
-    return any(term in t for term in terms)
+    terms = [
+        "chest pain", "can't breathe", "cannot breathe", "breathlessness",
+        "heavy bleeding", "unconscious", "fainted", "stroke", "severe allergic",
+        "high fever after surgery", "बहुत खून", "सांस नहीं", "सीने में दर्द",
+        "बेहोश", "तेज बुखार",
+    ]
+    lowered = text.lower()
+    return any(term in lowered for term in terms)
+
+
+# ---------------------------------------------------------------------------
+# Receptionist dashboard authentication and pages
+# ---------------------------------------------------------------------------
+def require_receptionist(credentials: HTTPBasicCredentials = Depends(security)):
+    if not ADMIN_PASSWORD:
+        raise HTTPException(
+            status_code=503,
+            detail="Reception dashboard is not configured. Set ADMIN_PASSWORD in Render."
+        )
+
+    user_ok = hmac.compare_digest(
+        credentials.username.encode("utf-8"),
+        ADMIN_USERNAME.encode("utf-8"),
+    )
+    pass_ok = hmac.compare_digest(
+        credentials.password.encode("utf-8"),
+        ADMIN_PASSWORD.encode("utf-8"),
+    )
+    if not (user_ok and pass_ok):
+        raise HTTPException(
+            status_code=401,
+            detail="Incorrect receptionist login",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+    return True
+
+
+def esc(value) -> str:
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+@app.get("/admin/appointments", response_class=HTMLResponse)
+def appointment_dashboard(
+    request: Request,
+    authorised: bool = Depends(require_receptionist),
+):
+    status_filter = request.query_params.get("status", "").strip().lower()
+    allowed_statuses = {"pending", "contacted", "confirmed", "cancelled"}
+
+    query = """
+        SELECT id, patient_name, phone, doctor, preferred_datetime,
+               notes, status, created_at
+        FROM appointment_requests
+    """
+    params = []
+    if status_filter in allowed_statuses:
+        query += " WHERE lower(status)=?"
+        params.append(status_filter)
+    query += " ORDER BY id DESC"
+
+    with db() as conn:
+        rows = conn.execute(query, params).fetchall()
+        counts = {
+            row["status"]: row["n"]
+            for row in conn.execute(
+                "SELECT lower(status) AS status, COUNT(*) AS n "
+                "FROM appointment_requests GROUP BY lower(status)"
+            ).fetchall()
+        }
+        total = sum(counts.values())
+
+    table_rows = []
+    for row in rows:
+        status = (row["status"] or "pending").lower()
+        options = ""
+        for value, label in [
+            ("pending", "Pending"),
+            ("contacted", "Contacted"),
+            ("confirmed", "Confirmed"),
+            ("cancelled", "Cancelled"),
+        ]:
+            selected = " selected" if status == value else ""
+            options += f'<option value="{value}"{selected}>{label}</option>'
+
+        table_rows.append(f"""
+        <tr>
+          <td>#{row['id']}</td>
+          <td><strong>{esc(row['patient_name'])}</strong><br>
+              <a href="https://wa.me/{esc(row['phone'])}" target="_blank" rel="noopener">
+                {esc(row['phone'])}
+              </a></td>
+          <td>{esc(row['doctor'])}</td>
+          <td>{esc(row['preferred_datetime'])}</td>
+          <td>{esc(row['created_at'])}</td>
+          <td>
+            <form method="post" action="/admin/appointments/{row['id']}/update">
+              <select name="status">{options}</select>
+              <input name="notes" value="{esc(row['notes'])}"
+                     placeholder="Reception note" maxlength="500">
+              <button type="submit">Save</button>
+            </form>
+          </td>
+        </tr>
+        """)
+
+    if not table_rows:
+        table_rows.append('<tr><td colspan="6">No appointment requests found.</td></tr>')
+
+    filters = []
+    for value, label in [
+        ("", "All"),
+        ("pending", "Pending"),
+        ("contacted", "Contacted"),
+        ("confirmed", "Confirmed"),
+        ("cancelled", "Cancelled"),
+    ]:
+        active = "active" if status_filter == value else ""
+        filters.append(
+            f'<a class="{active}" href="/admin/appointments?status={value}">{label}</a>'
+        )
+
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(CLINIC_NAME)} | Reception Appointments</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ margin:0; padding:24px; font-family:Arial,sans-serif; color:#1f2937; background:#f4f6f8; }}
+  main {{ max-width:1400px; margin:auto; }}
+  header {{ display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }}
+  h1 {{ font-size:25px; margin:0 0 6px; }}
+  .muted {{ color:#64748b; font-size:13px; }}
+  .stats {{ display:grid; grid-template-columns:repeat(4,minmax(120px,1fr)); gap:12px; margin:22px 0; }}
+  .stat {{ background:white; padding:16px; border-radius:10px; border:1px solid #e2e8f0; }}
+  .number {{ font-size:26px; font-weight:700; margin-top:6px; }}
+  nav {{ display:flex; gap:8px; flex-wrap:wrap; margin:16px 0; }}
+  nav a {{ text-decoration:none; color:#334155; padding:8px 12px; background:white; border:1px solid #dbe2ea; border-radius:7px; }}
+  nav a.active {{ background:#e5eefb; border-color:#8aa9d6; font-weight:bold; }}
+  .table-wrap {{ overflow-x:auto; background:white; border:1px solid #e2e8f0; border-radius:10px; }}
+  table {{ width:100%; border-collapse:collapse; min-width:900px; }}
+  th,td {{ padding:12px; border-bottom:1px solid #e5e7eb; text-align:left; vertical-align:top; font-size:14px; }}
+  th {{ background:#f8fafc; white-space:nowrap; }}
+  input,select,button {{ padding:8px; margin:3px 2px; border:1px solid #cbd5e1; border-radius:6px; }}
+  input {{ min-width:160px; }}
+  button {{ background:#1d4ed8; color:white; border:0; cursor:pointer; }}
+  button:hover {{ background:#1e40af; }}
+  @media(max-width:700px) {{ body {{ padding:14px; }} .stats {{ grid-template-columns:repeat(2,1fr); }} }}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>{esc(CLINIC_NAME)} – Appointment Desk</h1>
+      <div class="muted">Receptionist dashboard · Requests are not confirmed until staff confirms them.</div>
+    </div>
+    <div class="muted">Refresh the page to see the latest requests.</div>
+  </header>
+  <section class="stats">
+    <div class="stat"><div class="muted">All requests</div><div class="number">{total}</div></div>
+    <div class="stat"><div class="muted">Pending</div><div class="number">{counts.get('pending', 0)}</div></div>
+    <div class="stat"><div class="muted">Contacted</div><div class="number">{counts.get('contacted', 0)}</div></div>
+    <div class="stat"><div class="muted">Confirmed</div><div class="number">{counts.get('confirmed', 0)}</div></div>
+  </section>
+  <nav>{''.join(filters)}</nav>
+  <div class="table-wrap">
+    <table>
+      <thead><tr>
+        <th>Request</th><th>Patient / WhatsApp</th><th>Doctor</th>
+        <th>Preferred date/time</th><th>Received (UTC)</th><th>Status / receptionist note</th>
+      </tr></thead>
+      <tbody>{''.join(table_rows)}</tbody>
+    </table>
+  </div>
+  <p class="muted">Patient information is confidential. Use this page only on authorised hospital devices.</p>
+</main>
+</body>
+</html>"""
+    return HTMLResponse(
+        content=page,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/admin/appointments/{appointment_id}/update")
+async def update_appointment(
+    appointment_id: int,
+    request: Request,
+    authorised: bool = Depends(require_receptionist),
+):
+    # Basic CSRF mitigation: browser form submissions must originate from this host.
+    origin = request.headers.get("origin")
+    if origin:
+        expected_host = request.headers.get("host", "")
+        if origin.split("://", 1)[-1].rstrip("/") != expected_host:
+            raise HTTPException(status_code=403, detail="Invalid request origin")
+
+    raw = (await request.body()).decode("utf-8", errors="replace")
+    form = parse_qs(raw, keep_blank_values=True)
+    status = form.get("status", ["pending"])[0].strip().lower()
+    notes = form.get("notes", [""])[0].strip()[:500]
+
+    allowed_statuses = {"pending", "contacted", "confirmed", "cancelled"}
+    if status not in allowed_statuses:
+        raise HTTPException(status_code=400, detail="Invalid appointment status")
+
+    with db() as conn:
+        cur = conn.execute("""
+            UPDATE appointment_requests
+            SET status=?, notes=?, updated_at=?
+            WHERE id=?
+        """, (
+            status, notes, datetime.now(timezone.utc).isoformat(), appointment_id
+        ))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Appointment request not found")
+
+    return RedirectResponse(url="/admin/appointments", status_code=303)
+
+
+# ---------------------------------------------------------------------------
+# Health check and Meta webhook
+# ---------------------------------------------------------------------------
+@app.get("/")
+async def home():
+    return {"status": "Webhook server is running"}
+
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "surgical-clinic-whatsapp-bot"}
+    return {"status": "ok", "service": "hospital-whatsapp-assistant"}
+
 
 @app.get("/webhook")
 def verify_webhook(request: Request):
     mode = request.query_params.get("hub.mode")
     token = request.query_params.get("hub.verify_token")
     challenge = request.query_params.get("hub.challenge")
-    if mode == "subscribe" and token and hmac.compare_digest(token, WA_VERIFY_TOKEN):
+    if (
+        mode == "subscribe"
+        and token
+        and WA_VERIFY_TOKEN
+        and hmac.compare_digest(token, WA_VERIFY_TOKEN)
+    ):
         return PlainTextResponse(challenge or "")
     raise HTTPException(status_code=403, detail="Webhook verification failed")
+
 
 @app.post("/webhook")
 async def receive_webhook(request: Request):
     raw = await request.body()
     signature = request.headers.get("X-Hub-Signature-256", "")
+
+    # Validate Meta's signature whenever the App Secret is configured.
     if WA_APP_SECRET and not verify_signature(raw, signature):
         raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
     payload = json.loads(raw or b"{}")
     for entry in payload.get("entry", []):
         for change in entry.get("changes", []):
@@ -254,26 +649,54 @@ async def receive_webhook(request: Request):
                 sender = message.get("from", "")
                 if not msg_id or not sender or already_seen(msg_id):
                     continue
+
                 msg_type = message.get("type")
-                body = message.get("text", {}).get("body", "") if msg_type == "text" else ""
-                remember_message(msg_id, sender, body or f"[{msg_type or 'unknown'}]")
+                body = (
+                    message.get("text", {}).get("body", "")
+                    if msg_type == "text" else ""
+                )
+                remember_message(
+                    msg_id, sender, body or f"[{msg_type or 'unknown'}]"
+                )
+
                 if not body:
-                    send_whatsapp(sender, "Please send your question as text, or contact the clinic team for help.")
+                    send_whatsapp(
+                        sender,
+                        "Please send your question as text, or contact the hospital team for help.",
+                    )
                     continue
+
                 if is_urgent(body):
-                    answer = ("Your symptoms may need urgent assessment. Please do not wait for a WhatsApp reply. "
-                              "Go to the nearest emergency department or call 112 in India now. "
-                              "The clinic team has been alerted.\n\n"
-                              "आपके लक्षणों में तुरंत जांच की जरूरत हो सकती है। WhatsApp पर इंतज़ार न करें। "
-                              "नज़दीकी इमरजेंसी जाएं या भारत में 112 पर कॉल करें।")
-                    notify_staff("Urgent patient message - immediate human review",
-                                 f"WhatsApp: {sender}\nMessage received. Please review the WhatsApp conversation immediately.")
+                    answer = (
+                        "Your symptoms may need urgent assessment. Please do not wait for a "
+                        "WhatsApp reply. Go to the nearest emergency department or call 112 "
+                        "in India now. The hospital team has been alerted.\n\n"
+                        "आपके लक्षणों में तुरंत जांच की जरूरत हो सकती है। WhatsApp पर इंतज़ार "
+                        "न करें। नज़दीकी इमरजेंसी जाएं या भारत में 112 पर कॉल करें।"
+                    )
+                    try:
+                        notify_staff(
+                            "Urgent patient message - immediate human review",
+                            f"WhatsApp: {sender}\nA potentially urgent message was received. "
+                            "Please review the conversation immediately.",
+                        )
+                    except Exception:
+                        log.exception("Failed to notify staff about urgent message")
                 else:
-                    answer = appointment_flow(sender, body)
-                    if answer is None:
-                        answer = ai_reply(sender, body)
+                    try:
+                        answer = appointment_flow(sender, body)
+                        if answer is None:
+                            answer = ai_reply(sender, body)
+                    except Exception:
+                        log.exception("Failed to process incoming WhatsApp message")
+                        answer = (
+                            "We are sorry, but we could not process your message just now. "
+                            "Please try again or contact the hospital reception."
+                        )
+
                 try:
                     send_whatsapp(sender, answer[:4000])
                 except Exception:
                     log.exception("Failed to send WhatsApp reply")
+
     return {"status": "received"}
