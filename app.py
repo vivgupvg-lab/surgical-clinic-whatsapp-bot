@@ -1207,17 +1207,16 @@ async def receive_webhook(request: Request):
                     continue
 
                 if is_urgent(body):
+                    # Fixed, hospital-approved emergency wording. Do not generate this with AI.
                     answer = (
-                        "If you need emergency medical services, please do not wait for a "
-                        "WhatsApp reply. Kindly come directly to the Emergency Department "
-                        "at Veda Hospital, or call 8950011000 or 9996784548 for assistance. "
-                        "If you cannot reach the hospital promptly or the situation is "
-                        "life-threatening, call India's emergency number 112.\n\n"
-                        "यदि आपको आपातकालीन चिकित्सा सहायता की आवश्यकता है, तो कृपया WhatsApp "
-                        "पर उत्तर का इंतज़ार न करें। सीधे Veda Hospital के Emergency Department "
-                        "पहुंचें या सहायता के लिए 8950011000 अथवा 9996784548 पर कॉल करें। "
-                        "यदि अस्पताल से तुरंत संपर्क नहीं हो पा रहा है या स्थिति जानलेवा है, "
-                        "तो भारत के आपातकालीन नंबर 112 पर कॉल करें।"
+                        "Your symptoms may require urgent medical attention. Please do not "
+                        "wait for a WhatsApp reply. Proceed immediately to the Emergency "
+                        "Department at Veda Hospital, or call 8950011000 or 9996784548 for "
+                        "assistance. If you cannot reach the hospital promptly, call 112.\n\n"
+                        "आपके लक्षणों में तुरंत चिकित्सा सहायता की आवश्यकता हो सकती है। कृपया "
+                        "WhatsApp पर जवाब का इंतज़ार न करें। तुरंत Veda Hospital के Emergency "
+                        "Department पहुँचें या सहायता के लिए 8950011000 अथवा 9996784548 पर "
+                        "कॉल करें। यदि अस्पताल से तुरंत संपर्क नहीं हो पाता है, तो 112 पर कॉल करें।"
                     )
                     try:
                         notify_staff(
