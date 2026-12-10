@@ -662,8 +662,11 @@ def is_urgent(text: str) -> bool:
     terms = [
         "chest pain", "can't breathe", "cannot breathe", "breathlessness",
         "heavy bleeding", "unconscious", "fainted", "stroke", "severe allergic",
-        "high fever after surgery", "बहुत खून", "सांस नहीं", "सीने में दर्द",
-        "बेहोश", "तेज बुखार",
+        "high fever after surgery", "severe abdominal pain", "extreme abdominal pain",
+        "unbearable abdominal pain", "sudden severe abdominal pain", "severe stomach pain",
+        "unbearable stomach pain", "severe belly pain", "पेट में तेज दर्द",
+        "पेट में बहुत तेज दर्द", "पेट में असहनीय दर्द",
+        "बहुत खून", "सांस नहीं", "सीने में दर्द", "बेहोश", "तेज बुखार",
     ]
     lowered = text.lower()
     return any(term in lowered for term in terms)
