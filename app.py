@@ -436,7 +436,7 @@ def get_active_doctors():
     with db() as conn:
         return conn.execute("""
             SELECT * FROM doctors WHERE active=1
-            ORDER BY department COLLATE NOCASE, name COLLATE NOCASE
+            ORDER BY LOWER(COALESCE(department, '')), LOWER(COALESCE(name, ''))
         """).fetchall()
 
 
