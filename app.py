@@ -5,6 +5,7 @@ import json
 import sqlite3
 import logging
 import html
+import uuid
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import parse_qs
@@ -136,6 +137,16 @@ def init_db():
             )
         """)
 
+        # Add conversation role to existing message databases without deleting history.
+        message_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        if "role" not in message_columns:
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN role TEXT NOT NULL DEFAULT 'user'"
+            )
+
         # Add doctor column to existing databases without deleting old records.
         columns = {
             row["name"]
@@ -160,11 +171,47 @@ def already_seen(message_id: str) -> bool:
 
 
 def remember_message(message_id: str, sender: str, body: str):
+    """Save an incoming WhatsApp message as a user turn."""
     with db() as conn:
         conn.execute(
-            "INSERT OR IGNORE INTO messages VALUES (?,?,?,?)",
+            """INSERT OR IGNORE INTO messages
+               (message_id, sender, body, created_at, role)
+               VALUES (?, ?, ?, ?, 'user')""",
             (message_id, sender, body, datetime.now(timezone.utc).isoformat()),
         )
+
+
+def remember_assistant_message(phone: str, body: str):
+    """Save the reply so the next patient message has conversational context."""
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO messages
+               (message_id, sender, body, created_at, role)
+               VALUES (?, ?, ?, ?, 'assistant')""",
+            (
+                "assistant-" + uuid.uuid4().hex,
+                phone,
+                body,
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+
+
+def get_conversation_history(phone: str, limit: int = 20):
+    """Return recent user and assistant turns in chronological order."""
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT role, body FROM messages
+               WHERE sender = ?
+               ORDER BY rowid DESC
+               LIMIT ?""",
+            (phone, limit),
+        ).fetchall()
+    return [
+        {"role": row["role"], "content": row["body"]}
+        for row in reversed(rows)
+        if row["body"]
+    ]
 
 
 def get_session(phone: str):
@@ -371,10 +418,27 @@ def ai_reply(phone: str, text: str) -> str:
             "max_num_results": 5,
         }]
 
+    # The current incoming message has already been saved by the webhook.
+    # Send recent turns (both patient and assistant) so follow-up questions
+    # retain their meaning across multiple WhatsApp messages.
+    history = get_conversation_history(phone, limit=20)
+    if not history or history[-1].get("role") != "user":
+        history.append({"role": "user", "content": text})
+
     response = client.responses.create(
         model=OPENAI_MODEL,
-        instructions=SYSTEM_PROMPT,
-        input=f"Patient WhatsApp number: {phone}\nPatient message: {text}",
+        instructions=(
+            SYSTEM_PROMPT
+            + "\\n\\nCONVERSATION CONTINUITY: Treat the supplied messages as one "
+              "ongoing WhatsApp conversation. Use earlier turns to resolve references "
+              "such as 'it', 'that', 'there', 'the doctor', or 'the procedure'. "
+              "Do not treat a follow-up question as a new topic unless the patient "
+              "clearly changes topics. If the reference is genuinely unclear, ask "
+              "one short clarifying question. Use the hospital knowledge base for "
+              "hospital-specific facts; conversation history provides context, "
+              "not authority to invent facts."
+        ),
+        input=history,
         tools=tools,
     )
     return response.output_text.strip()
@@ -695,8 +759,12 @@ async def receive_webhook(request: Request):
                         )
 
                 try:
-                    send_whatsapp(sender, answer[:4000])
+                    outgoing = answer[:4000]
+                    send_whatsapp(sender, outgoing)
+                    # Save only after the send call succeeds, so future turns
+                    # receive the actual assistant response in their history.
+                    remember_assistant_message(sender, outgoing)
                 except Exception:
-                    log.exception("Failed to send WhatsApp reply")
+                    log.exception("Failed to send or save WhatsApp reply")
 
     return {"status": "received"}
