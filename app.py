@@ -171,6 +171,21 @@ def init_db():
             # Appointment table's updated_at is optional; status updates use it when present.
             conn.execute("ALTER TABLE appointment_requests ADD COLUMN updated_at TEXT")
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS doctors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                department TEXT NOT NULL DEFAULT '',
+                specialty TEXT NOT NULL DEFAULT '',
+                qualification TEXT NOT NULL DEFAULT '',
+                room TEXT NOT NULL DEFAULT '',
+                opd_schedule TEXT NOT NULL DEFAULT '',
+                leave_dates TEXT NOT NULL DEFAULT '',
+                active INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT
+            )
+        """)
+
 
 init_db()
 
@@ -420,6 +435,49 @@ def notify_staff(subject: str, body: str):
 
 
 # ---------------------------------------------------------------------------
+# Live doctor directory helpers
+# ---------------------------------------------------------------------------
+def get_active_doctors():
+    with db() as conn:
+        return conn.execute("""
+            SELECT * FROM doctors WHERE active=1
+            ORDER BY department COLLATE NOCASE, name COLLATE NOCASE
+        """).fetchall()
+
+
+def doctor_directory_context():
+    doctors = get_active_doctors()
+    if not doctors:
+        return "No active doctors have been entered in the live database."
+    return "\\n".join(
+        f"Doctor: {d['name']}; Department: {d['department'] or 'Not specified'}; "
+        f"Specialty: {d['specialty'] or 'Not specified'}; Qualification: {d['qualification'] or 'Not specified'}; "
+        f"Room: {d['room'] or 'Not specified'}; OPD: {d['opd_schedule'] or 'Not published'}; "
+        f"Leave/unavailable dates: {d['leave_dates'] or 'None entered'}."
+        for d in doctors
+    )
+
+
+def find_active_doctor(name):
+    target = " ".join((name or "").strip().lower().split())
+    if not target:
+        return None
+    doctors = get_active_doctors()
+    exact = [d for d in doctors if " ".join(d["name"].lower().split()) == target]
+    if len(exact) == 1:
+        return exact[0]
+    matches = [d for d in doctors if target in d["name"].lower() or d["name"].lower() in target]
+    return matches[0] if len(matches) == 1 else None
+
+
+def format_doctor_choices():
+    doctors = get_active_doctors()
+    if not doctors:
+        return "Our doctor directory is being updated. Please contact Veda Hospital reception."
+    return "\\n".join(f"• {d['name']} – {d['department'] or d['specialty'] or 'Department not specified'}" for d in doctors)
+
+
+# ---------------------------------------------------------------------------
 # Appointment request workflow
 # Phone number is captured automatically from the WhatsApp sender.
 # Patient is asked for name, doctor, and preferred date/time.
@@ -486,10 +544,22 @@ def appointment_flow(phone: str, text: str):
         )
 
     if state == "doctor":
-        data["doctor"] = cleaned
+        selected = find_active_doctor(cleaned)
+        if not selected:
+            return (
+                "Please choose a doctor from our current directory:\n"
+                + format_doctor_choices()
+                + "\n\nIf the doctor is not listed, please contact Veda Hospital reception.\n"
+                "कृपया सूची में से डॉक्टर का नाम चुनें।"
+            )
+        data["doctor"] = selected["name"]
         set_session(phone, "when", data)
         return (
-            "What date and approximate time would you prefer?\n"
+            f"Thank you. You selected {selected['name']}.\n"
+            f"Department: {selected['department'] or 'Please confirm with reception'}\n"
+            f"OPD: {selected['opd_schedule'] or 'Please confirm timings with reception'}\n"
+            f"Leave/unavailable dates: {selected['leave_dates'] or 'None currently listed'}\n\n"
+            "What date and approximate time would you prefer? The receptionist will confirm the appointment.\n"
             "आप किस तारीख और लगभग किस समय आना चाहेंगे?"
         )
 
@@ -565,10 +635,14 @@ def ai_reply(phone: str, text: str) -> str:
     if not history or history[-1].get("role") != "user":
         history.append({"role": "user", "content": text})
 
+    live_doctors = doctor_directory_context()
     response = client.responses.create(
         model=OPENAI_MODEL,
         instructions=(
             SYSTEM_PROMPT
+            + "\\\\n\\\\nLIVE DOCTOR DIRECTORY FROM THE HOSPITAL DATABASE:\\\\n"
+            + live_doctors
+            + "\\\\nUse this database as the current source of truth for doctor names, departments, OPD schedules and listed leave dates. Never invent timings or availability. If information is missing or unclear, direct the patient to reception.\\\\n"
             + "\\n\\nCONVERSATION CONTINUITY: Treat the supplied messages as one "
               "ongoing WhatsApp conversation. Use earlier turns to resolve references "
               "such as 'it', 'that', 'there', 'the doctor', or 'the procedure'. "
@@ -731,7 +805,7 @@ th {{background:#f8fafc}} .flag {{color:#9a3412;background:#ffedd5;padding:4px 7
 .ok {{color:#166534}} a {{color:#1d4ed8}} .note {{margin:14px 0;padding:12px;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;font-size:13px}}
 </style></head><body><main>
 <h1>{esc(CLINIC_NAME)} – Conversation Review</h1>
-<div class="muted"><a href="/admin/appointments">Appointment Desk</a> · Refresh this page to load the latest messages.</div>
+<div class="muted"><a href="/admin/appointments">Appointment Desk</a> · <a href="/admin/doctors">Doctor & OPD Management</a> · Refresh for latest messages.</div>
 <section class="stats">
 <div class="stat"><div class="muted">Total conversations</div><div class="number">{len(conversations)}</div></div>
 <div class="stat"><div class="muted">Flagged for review</div><div class="number">{unanswered_count}</div></div>
@@ -798,6 +872,91 @@ main {{max-width:900px;margin:auto}} h1 {{font-size:22px}} .muted {{color:#64748
 </main></body></html>"""
     return HTMLResponse(page, headers={"Cache-Control": "no-store"})
 
+
+
+@app.get("/admin/doctors", response_class=HTMLResponse)
+def doctor_dashboard(authorised: bool = Depends(require_receptionist)):
+    with db() as conn:
+        doctors = conn.execute("SELECT * FROM doctors ORDER BY active DESC, department, name").fetchall()
+    rows = []
+    for d in doctors:
+        rows.append(f"""
+        <tr><td>{esc(d['name'])}<br><small>#{d['id']}</small></td>
+        <td>{esc(d['department'])}<br>{esc(d['specialty'])}</td>
+        <td>{esc(d['qualification'])}</td><td>{esc(d['room'])}</td>
+        <td>{esc(d['opd_schedule'])}</td><td>{esc(d['leave_dates'])}</td>
+        <td>{'Active' if d['active'] else 'Inactive'}</td>
+        <td><form method="post" action="/admin/doctors/save" class="edit">
+        <input type="hidden" name="doctor_id" value="{d['id']}">
+        <input name="name" required value="{esc(d['name'])}" placeholder="Doctor name">
+        <input name="department" value="{esc(d['department'])}" placeholder="Department">
+        <input name="specialty" value="{esc(d['specialty'])}" placeholder="Specialty">
+        <input name="qualification" value="{esc(d['qualification'])}" placeholder="Qualification">
+        <input name="room" value="{esc(d['room'])}" placeholder="Room">
+        <textarea name="opd_schedule" placeholder="OPD days and timings">{esc(d['opd_schedule'])}</textarea>
+        <textarea name="leave_dates" placeholder="Leave dates YYYY-MM-DD, comma separated">{esc(d['leave_dates'])}</textarea>
+        <label><input type="checkbox" name="active" value="1" {'checked' if d['active'] else ''}> Active</label>
+        <button>Save changes</button></form></td></tr>""")
+    if not rows:
+        rows.append('<tr><td colspan="8">No doctors added yet.</td></tr>')
+    page = f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Veda Hospital | Doctors & OPD</title><style>
+    body{{font-family:Arial;background:#f4f6f8;color:#1f2937;padding:20px}}main{{max-width:1500px;margin:auto}}
+    .panel,table{{background:white;border:1px solid #ddd;border-radius:8px}}.panel{{padding:16px;margin:16px 0}}
+    .grid{{display:grid;grid-template-columns:repeat(3,minmax(160px,1fr));gap:9px}}
+    input,textarea,button{{font:inherit;padding:9px;border:1px solid #cbd5e1;border-radius:5px;width:100%;box-sizing:border-box}}
+    textarea{{min-height:55px}}button{{background:#1d4ed8;color:white;border:0;cursor:pointer;margin-top:6px}}
+    .wrap{{overflow-x:auto}}table{{border-collapse:collapse;width:100%;min-width:1150px}}td,th{{padding:10px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top;font-size:13px}}
+    th{{background:#f8fafc}}.edit{{min-width:230px;display:grid;gap:5px}}label{{font-size:13px}}label input{{width:auto}}
+    .note{{background:#fff7ed;padding:12px;border:1px solid #fed7aa;border-radius:7px;font-size:13px}}
+    a{{color:#1d4ed8}}small{{color:#64748b}}@media(max-width:750px){{.grid{{grid-template-columns:1fr}}}}
+    </style></head><body><main>
+    <h1>Veda Hospital – Doctor & OPD Management</h1>
+    <p><a href="/admin/appointments">Appointment Desk</a> · <a href="/admin/conversations">Conversation Review</a></p>
+    <div class="note"><b>Instructions:</b> Enter OPD days and timings in plain text. Enter leave dates as YYYY-MM-DD separated by commas, e.g. 2026-12-15, 2026-12-18. Untick Active to hide a doctor from patient answers and appointment selection. Changes save directly to the database; no code deployment is needed.</div>
+    <section class="panel"><h2>Add a new doctor</h2><form method="post" action="/admin/doctors/save"><div class="grid">
+    <input name="name" required placeholder="Doctor name (required)"><input name="department" placeholder="Department">
+    <input name="specialty" placeholder="Specialty"><input name="qualification" placeholder="Qualification">
+    <input name="room" placeholder="OPD room / location"><textarea name="opd_schedule" placeholder="OPD schedule, e.g. Mon–Sat, 9 AM–1 PM"></textarea>
+    <textarea name="leave_dates" placeholder="Leave dates YYYY-MM-DD, comma separated"></textarea></div>
+    <p><label><input type="checkbox" name="active" value="1" checked> Active / accepting appointment requests</label></p><button>Add doctor</button></form></section>
+    <h2>Current doctor directory</h2><div class="wrap"><table><thead><tr>
+    <th>Doctor</th><th>Department / specialty</th><th>Qualification</th><th>Room</th><th>OPD</th><th>Leave dates</th><th>Status</th><th>Edit</th>
+    </tr></thead><tbody>{''.join(rows)}</tbody></table></div></main></body></html>"""
+    return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/admin/doctors/save")
+async def save_doctor(request: Request, authorised: bool = Depends(require_receptionist)):
+    origin = request.headers.get("origin")
+    if origin and origin.split("://", 1)[-1].rstrip("/") != request.headers.get("host", ""):
+        raise HTTPException(status_code=403, detail="Invalid request origin")
+    raw = (await request.body()).decode("utf-8", errors="replace")
+    form = parse_qs(raw, keep_blank_values=True)
+    def val(key):
+        return form.get(key, [""])[0].strip()
+    name = val("name")[:120]
+    if not name:
+        raise HTTPException(status_code=400, detail="Doctor name is required")
+    values = (name, val("department")[:120], val("specialty")[:120],
+              val("qualification")[:160], val("room")[:100], val("opd_schedule")[:1000],
+              val("leave_dates")[:1000], 1 if val("active") == "1" else 0,
+              datetime.now(timezone.utc).isoformat())
+    doctor_id = val("doctor_id")
+    with db() as conn:
+        if doctor_id:
+            if not doctor_id.isdigit():
+                raise HTTPException(status_code=400, detail="Invalid doctor ID")
+            cur = conn.execute("""UPDATE doctors SET name=?,department=?,specialty=?,qualification=?,
+                room=?,opd_schedule=?,leave_dates=?,active=?,updated_at=? WHERE id=?""",
+                values + (int(doctor_id),))
+            if not cur.rowcount:
+                raise HTTPException(status_code=404, detail="Doctor not found")
+        else:
+            conn.execute("""INSERT INTO doctors
+                (name,department,specialty,qualification,room,opd_schedule,leave_dates,active,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?)""", values)
+    return RedirectResponse("/admin/doctors", status_code=303)
 
 
 @app.get("/admin/appointments", response_class=HTMLResponse)
@@ -915,7 +1074,7 @@ def appointment_dashboard(
   <header>
     <div>
       <h1>{esc(CLINIC_NAME)} – Appointment Desk</h1>
-      <div class="muted">Receptionist dashboard · Requests are not confirmed until staff confirms them.</div>
+      <div class="muted">Receptionist dashboard · <a href="/admin/doctors">Doctor & OPD Management</a> · Requests are not confirmed until staff confirms them.</div>
     </div>
     <div class="muted">Refresh the page to see the latest requests.</div>
   </header>
