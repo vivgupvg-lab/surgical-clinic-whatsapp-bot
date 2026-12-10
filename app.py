@@ -6,7 +6,7 @@ import sqlite3
 import logging
 import html
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional
 from urllib.parse import parse_qs
 
@@ -212,6 +212,57 @@ def get_conversation_history(phone: str, limit: int = 20):
         for row in reversed(rows)
         if row["body"]
     ]
+
+
+# A new WhatsApp conversation begins after 24 hours without a patient message.
+WELCOME_INACTIVITY_HOURS = 24
+
+WELCOME_MESSAGE = """🙏 Namaste and welcome to Veda Hospital!
+
+Thank you for contacting us. We are delighted to assist you.
+
+I am Veda Hospital's Virtual Assistant, your digital reception companion. I can help you with:
+
+🏥 Hospital information – our facilities, departments and services.
+👨‍⚕️ Doctors & OPD – doctor information and consultation timings.
+📅 Appointments – register an appointment request.
+ℹ️ Patient information – general information about procedures, admissions and hospital services.
+❓ General queries – other hospital-related questions.
+
+I can communicate in English, हिंदी or Hinglish.
+
+If I don't have the right information, I will direct you to our hospital team.
+
+A small note: I am an AI assistant, not a doctor. I cannot diagnose conditions or prescribe medicines. For medical emergencies, please seek emergency care immediately.
+
+नमस्कार! Veda Hospital में आपका स्वागत है। आप मुझसे हिंदी, English या Hinglish में बात कर सकते हैं। अस्पताल की जानकारी, डॉक्टरों, OPD, अपॉइंटमेंट और सामान्य प्रश्नों में मैं आपकी सहायता कर सकता/सकती हूँ।
+
+Veda Hospital – Your Health, Our Priority. ❤️"""
+
+
+def is_new_conversation(phone: str, inactivity_hours: int = WELCOME_INACTIVITY_HOURS) -> bool:
+    """Return True if this is the first patient message or follows 24h of inactivity."""
+    with db() as conn:
+        row = conn.execute(
+            """SELECT created_at FROM messages
+               WHERE sender = ? AND role = 'user'
+               ORDER BY rowid DESC LIMIT 1""",
+            (phone,),
+        ).fetchone()
+
+    if not row or not row["created_at"]:
+        return True
+
+    try:
+        last_message_at = datetime.fromisoformat(row["created_at"])
+        if last_message_at.tzinfo is None:
+            last_message_at = last_message_at.replace(tzinfo=timezone.utc)
+        elapsed = datetime.now(timezone.utc) - last_message_at.astimezone(timezone.utc)
+        return elapsed >= timedelta(hours=inactivity_hours)
+    except (TypeError, ValueError):
+        # If an old timestamp cannot be interpreted safely, do not interrupt
+        # an ongoing conversation with an unexpected welcome message.
+        return False
 
 
 def get_session(phone: str):
@@ -893,6 +944,9 @@ async def receive_webhook(request: Request):
                     message.get("text", {}).get("body", "")
                     if msg_type == "text" else ""
                 )
+                # Check before saving this message, otherwise it would appear
+                # to be the latest patient message and hide the 24h gap.
+                new_conversation = bool(body) and is_new_conversation(sender)
                 remember_message(
                     msg_id, sender, body or f"[{msg_type or 'unknown'}]"
                 )
@@ -931,6 +985,12 @@ async def receive_webhook(request: Request):
                             "We are sorry, but we could not process your message just now. "
                             "Please try again or contact the hospital reception."
                         )
+
+                    # Send the welcome once at the start of a new conversation.
+                    # Urgent messages bypass the welcome so emergency guidance
+                    # is never delayed or pushed below introductory text.
+                    if new_conversation:
+                        answer = WELCOME_MESSAGE + "\n\n" + answer
 
                 try:
                     outgoing = answer[:4000]
