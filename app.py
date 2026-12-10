@@ -486,6 +486,180 @@ def esc(value) -> str:
     return html.escape("" if value is None else str(value), quote=True)
 
 
+# ---------------------------------------------------------------------------
+# Conversation review dashboard
+# ---------------------------------------------------------------------------
+def looks_unanswered(reply: str) -> bool:
+    """Heuristic flag for replies that indicate missing/uncertain information.
+    This is a review aid, not a definitive judgement of answer quality.
+    """
+    value = (reply or "").lower()
+    indicators = [
+        "staff will clarify", "team will clarify", "our team can clarify",
+        "reception team can clarify", "please check with reception",
+        "contact the hospital team", "contact hospital reception",
+        "don't have information", "do not have information",
+        "don't have confirmed", "do not have confirmed",
+        "cannot confirm", "can't confirm", "unable to confirm",
+        "not available in our records", "not mentioned in",
+        "could not process your message", "couldn't process",
+        "मुझे इसकी जानकारी नहीं", "हमारी टीम पुष्टि करेगी",
+        "रिसेप्शन से पुष्टि", "अस्पताल की टीम से संपर्क",
+        "जानकारी उपलब्ध नहीं", "पुष्टि नहीं कर सकता",
+    ]
+    return any(term in value for term in indicators)
+
+
+@app.get("/admin/conversations", response_class=HTMLResponse)
+def conversation_dashboard(
+    request: Request,
+    authorised: bool = Depends(require_receptionist),
+):
+    view = request.query_params.get("view", "all").strip().lower()
+    if view not in {"all", "unanswered"}:
+        view = "all"
+
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT sender, role, body, created_at
+            FROM messages
+            WHERE sender IS NOT NULL AND sender != ''
+            ORDER BY rowid ASC
+        """).fetchall()
+
+    conversations = {}
+    for row in rows:
+        phone = row["sender"]
+        item = conversations.setdefault(phone, {
+            "messages": [], "last_at": row["created_at"] or "",
+            "last_body": row["body"] or "", "unanswered": False,
+            "count": 0,
+        })
+        item["messages"].append(row)
+        item["last_at"] = row["created_at"] or item["last_at"]
+        item["last_body"] = row["body"] or item["last_body"]
+        item["count"] += 1
+
+    for item in conversations.values():
+        for i, message in enumerate(item["messages"]):
+            if message["role"] == "assistant" and looks_unanswered(message["body"]):
+                item["unanswered"] = True
+                break
+
+    selected = [
+        (phone, item) for phone, item in conversations.items()
+        if view == "all" or item["unanswered"]
+    ]
+    selected.sort(key=lambda pair: pair[1]["last_at"], reverse=True)
+    unanswered_count = sum(1 for item in conversations.values() if item["unanswered"])
+
+    rows_html = []
+    for phone, item in selected:
+        status = (
+            '<span class="flag">Needs review</span>'
+            if item["unanswered"] else '<span class="ok">No obvious gap detected</span>'
+        )
+        rows_html.append(f"""
+        <tr>
+          <td><a href="/admin/conversations/{esc(phone)}">{esc(phone)}</a></td>
+          <td>{esc(item['last_at'])}</td>
+          <td>{item['count']}</td>
+          <td>{esc((item['last_body'] or '')[:180])}</td>
+          <td>{status}</td>
+          <td><a href="/admin/conversations/{esc(phone)}">Open conversation</a></td>
+        </tr>
+        """)
+
+    if not rows_html:
+        rows_html.append('<tr><td colspan="6">No conversations found for this view.</td></tr>')
+
+    page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(CLINIC_NAME)} | Conversation Review</title>
+<style>
+* {{box-sizing:border-box}} body {{margin:0;padding:24px;font-family:Arial,sans-serif;color:#1f2937;background:#f4f6f8}}
+main {{max-width:1400px;margin:auto}} h1 {{font-size:25px;margin:0 0 8px}}
+.muted {{color:#64748b;font-size:13px}} .stats {{display:flex;gap:12px;flex-wrap:wrap;margin:20px 0}}
+.stat {{background:white;padding:15px 20px;border:1px solid #e2e8f0;border-radius:9px}}
+.number {{font-size:24px;font-weight:bold}} nav {{display:flex;gap:8px;margin:16px 0;flex-wrap:wrap}}
+nav a {{padding:9px 13px;background:white;border:1px solid #dbe2ea;border-radius:7px;text-decoration:none;color:#334155}}
+nav a.active {{background:#e5eefb;border-color:#8aa9d6;font-weight:bold}}
+.table-wrap {{overflow-x:auto;background:white;border:1px solid #e2e8f0;border-radius:10px}}
+table {{width:100%;border-collapse:collapse;min-width:850px}} th,td {{padding:12px;border-bottom:1px solid #e5e7eb;text-align:left;vertical-align:top;font-size:14px}}
+th {{background:#f8fafc}} .flag {{color:#9a3412;background:#ffedd5;padding:4px 7px;border-radius:5px;font-weight:bold}}
+.ok {{color:#166534}} a {{color:#1d4ed8}} .note {{margin:14px 0;padding:12px;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;font-size:13px}}
+</style></head><body><main>
+<h1>{esc(CLINIC_NAME)} – Conversation Review</h1>
+<div class="muted"><a href="/admin/appointments">Appointment Desk</a> · Refresh this page to load the latest messages.</div>
+<section class="stats">
+<div class="stat"><div class="muted">Total conversations</div><div class="number">{len(conversations)}</div></div>
+<div class="stat"><div class="muted">Flagged for review</div><div class="number">{unanswered_count}</div></div>
+</section>
+<div class="note"><strong>Important:</strong> “Needs review” is an automatic phrase-based flag for replies that appear uncertain or refer the patient to staff. It can miss some incorrect answers and may flag some adequate replies. Please review the full exchange before changing the knowledge base.</div>
+<nav>
+<a class="{'active' if view == 'all' else ''}" href="/admin/conversations?view=all">All conversations ({len(conversations)})</a>
+<a class="{'active' if view == 'unanswered' else ''}" href="/admin/conversations?view=unanswered">Needs review ({unanswered_count})</a>
+</nav>
+<div class="table-wrap"><table><thead><tr>
+<th>WhatsApp number</th><th>Last message (UTC)</th><th>Messages</th><th>Latest message</th><th>Review flag</th><th></th>
+</tr></thead><tbody>{''.join(rows_html)}</tbody></table></div>
+<p class="muted">Patient information is confidential. Use only on authorised hospital devices.</p>
+</main></body></html>"""
+    return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/admin/conversations/{phone}", response_class=HTMLResponse)
+def conversation_detail(
+    phone: str,
+    authorised: bool = Depends(require_receptionist),
+):
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT role, body, created_at
+            FROM messages WHERE sender=?
+            ORDER BY rowid ASC
+        """, (phone,)).fetchall()
+
+    bubbles = []
+    for row in rows:
+        is_patient = row["role"] != "assistant"
+        label = "Patient" if is_patient else "Hospital bot"
+        css = "patient" if is_patient else "bot"
+        flag = (
+            '<div class="flag">Possible unanswered / uncertain response</div>'
+            if not is_patient and looks_unanswered(row["body"]) else ""
+        )
+        bubbles.append(f"""
+        <div class="message {css}">
+          <div class="meta">{label} · {esc(row['created_at'])}</div>
+          <div class="body">{esc(row['body'])}</div>{flag}
+        </div>
+        """)
+
+    if not bubbles:
+        bubbles.append("<p>No messages found for this number.</p>")
+
+    page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Conversation {esc(phone)}</title>
+<style>
+* {{box-sizing:border-box}} body {{margin:0;padding:22px;font-family:Arial,sans-serif;background:#f4f6f8;color:#1f2937}}
+main {{max-width:900px;margin:auto}} h1 {{font-size:22px}} .muted {{color:#64748b;font-size:13px}}
+.message {{padding:13px 15px;margin:12px 0;border-radius:10px;max-width:85%;white-space:pre-wrap;overflow-wrap:anywhere}}
+.patient {{background:white;border:1px solid #e2e8f0;margin-right:auto}} .bot {{background:#eaf2ff;border:1px solid #c7d9f5;margin-left:auto}}
+.meta {{font-size:12px;color:#64748b;margin-bottom:7px}} .body {{line-height:1.5}}
+.flag {{font-size:12px;color:#9a3412;background:#ffedd5;padding:5px 7px;border-radius:5px;margin-top:9px;display:inline-block}}
+</style></head><body><main>
+<h1>Conversation: {esc(phone)}</h1>
+<p class="muted"><a href="/admin/conversations">← Back to all conversations</a> · <a href="/admin/conversations?view=unanswered">Needs review</a></p>
+{''.join(bubbles)}
+<p class="muted">Messages are shown in stored order. Times are UTC.</p>
+</main></body></html>"""
+    return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
+
+
 @app.get("/admin/appointments", response_class=HTMLResponse)
 def appointment_dashboard(
     request: Request,
