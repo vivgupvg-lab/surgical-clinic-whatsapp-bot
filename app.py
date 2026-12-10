@@ -2,7 +2,6 @@ import os
 import hmac
 import hashlib
 import json
-import sqlite3
 import logging
 import html
 import uuid
@@ -16,6 +15,8 @@ from fastapi.responses import PlainTextResponse, HTMLResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from dotenv import load_dotenv
 from openai import OpenAI
+import psycopg
+from psycopg.rows import dict_row
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -26,7 +27,7 @@ app = FastAPI(title="Hospital WhatsApp Assistant")
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-DB_PATH = os.getenv("DB_PATH", "clinic_bot.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
 VECTOR_STORE_ID = os.getenv("OPENAI_VECTOR_STORE_ID", "")
@@ -112,79 +113,73 @@ Phone: {CLINIC_PHONE}
 # ---------------------------------------------------------------------------
 # Database and safe schema migration
 # ---------------------------------------------------------------------------
+class DatabaseConnection:
+    """Small adapter so the existing application can keep its ? SQL placeholders."""
+    def __init__(self):
+        if not DATABASE_URL:
+            raise RuntimeError("DATABASE_URL is not configured. Add the Neon connection string in Render Environment.")
+        self.connection = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=15)
+
+    def __enter__(self):
+        self.connection.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return self.connection.__exit__(exc_type, exc, tb)
+
+    def execute(self, sql, params=None):
+        # All application SQL uses positional ? placeholders; psycopg uses %s.
+        sql = sql.replace("?", "%s")
+        return self.connection.execute(sql, params or ())
+
+
 def db():
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return DatabaseConnection()
 
 
 def init_db():
     with db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS messages (
-                message_id TEXT PRIMARY KEY,
-                sender TEXT,
-                body TEXT,
-                created_at TEXT
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS sessions (
-                phone TEXT PRIMARY KEY,
-                state TEXT,
-                data TEXT,
-                updated_at TEXT
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS appointment_requests (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                phone TEXT,
-                patient_name TEXT,
-                reason TEXT,
-                preferred_datetime TEXT,
-                notes TEXT,
-                status TEXT DEFAULT 'pending',
-                created_at TEXT
-            )
-        """)
-
-        # Add conversation role to existing message databases without deleting history.
-        message_columns = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(messages)").fetchall()
-        }
-        if "role" not in message_columns:
-            conn.execute(
-                "ALTER TABLE messages ADD COLUMN role TEXT NOT NULL DEFAULT 'user'"
-            )
-
-        # Add doctor column to existing databases without deleting old records.
-        columns = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(appointment_requests)").fetchall()
-        }
-        if "doctor" not in columns:
-            conn.execute("ALTER TABLE appointment_requests ADD COLUMN doctor TEXT")
-
-        if "updated_at" not in columns:
-            # Appointment table's updated_at is optional; status updates use it when present.
-            conn.execute("ALTER TABLE appointment_requests ADD COLUMN updated_at TEXT")
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS doctors (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                department TEXT NOT NULL DEFAULT '',
-                specialty TEXT NOT NULL DEFAULT '',
-                qualification TEXT NOT NULL DEFAULT '',
-                room TEXT NOT NULL DEFAULT '',
-                opd_schedule TEXT NOT NULL DEFAULT '',
-                leave_dates TEXT NOT NULL DEFAULT '',
-                active INTEGER NOT NULL DEFAULT 1,
-                updated_at TEXT
-            )
-        """)
+        conn.execute("""CREATE TABLE IF NOT EXISTS messages (
+            seq BIGSERIAL PRIMARY KEY,
+            message_id TEXT UNIQUE NOT NULL,
+            sender TEXT,
+            body TEXT,
+            created_at TEXT,
+            role TEXT NOT NULL DEFAULT 'user'
+        )""")
+        conn.execute("""ALTER TABLE messages ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS sessions (
+            phone TEXT PRIMARY KEY,
+            state TEXT,
+            data TEXT,
+            updated_at TEXT
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS appointment_requests (
+            id BIGSERIAL PRIMARY KEY,
+            phone TEXT,
+            patient_name TEXT,
+            doctor TEXT,
+            reason TEXT,
+            preferred_datetime TEXT,
+            notes TEXT,
+            status TEXT DEFAULT 'pending',
+            created_at TEXT,
+            updated_at TEXT
+        )""")
+        conn.execute("ALTER TABLE appointment_requests ADD COLUMN IF NOT EXISTS doctor TEXT")
+        conn.execute("ALTER TABLE appointment_requests ADD COLUMN IF NOT EXISTS updated_at TEXT")
+        conn.execute("""CREATE TABLE IF NOT EXISTS doctors (
+            id BIGSERIAL PRIMARY KEY,
+            name TEXT NOT NULL,
+            department TEXT NOT NULL DEFAULT '',
+            specialty TEXT NOT NULL DEFAULT '',
+            qualification TEXT NOT NULL DEFAULT '',
+            room TEXT NOT NULL DEFAULT '',
+            opd_schedule TEXT NOT NULL DEFAULT '',
+            leave_dates TEXT NOT NULL DEFAULT '',
+            active INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT
+        )""")
 
 
 init_db()
@@ -201,9 +196,9 @@ def remember_message(message_id: str, sender: str, body: str):
     """Save an incoming WhatsApp message as a user turn."""
     with db() as conn:
         conn.execute(
-            """INSERT OR IGNORE INTO messages
+            """INSERT INTO messages
                (message_id, sender, body, created_at, role)
-               VALUES (?, ?, ?, ?, 'user')""",
+               VALUES (?, ?, ?, ?, 'user') ON CONFLICT (message_id) DO NOTHING""",
             (message_id, sender, body, datetime.now(timezone.utc).isoformat()),
         )
 
@@ -230,7 +225,7 @@ def get_conversation_history(phone: str, limit: int = 20):
         rows = conn.execute(
             """SELECT role, body FROM messages
                WHERE sender = ?
-               ORDER BY rowid DESC
+               ORDER BY seq DESC
                LIMIT ?""",
             (phone, limit),
         ).fetchall()
@@ -273,7 +268,7 @@ def is_new_conversation(phone: str, inactivity_hours: int = WELCOME_INACTIVITY_H
         row = conn.execute(
             """SELECT created_at FROM messages
                WHERE sender = ? AND role = 'user'
-               ORDER BY rowid DESC LIMIT 1""",
+               ORDER BY seq DESC LIMIT 1""",
             (phone,),
         ).fetchone()
 
@@ -490,6 +485,7 @@ def save_appointment(phone: str, data: dict) -> int:
                 (phone, patient_name, doctor, reason, preferred_datetime,
                  notes, status, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+            RETURNING id
         """, (
             phone,
             data.get("name", ""),
@@ -500,7 +496,7 @@ def save_appointment(phone: str, data: dict) -> int:
             now,
             now,
         ))
-        request_id = cur.lastrowid
+        request_id = cur.fetchone()["id"]
 
     return request_id
 
@@ -741,7 +737,7 @@ def conversation_dashboard(
             SELECT sender, role, body, created_at
             FROM messages
             WHERE sender IS NOT NULL AND sender != ''
-            ORDER BY rowid ASC
+            ORDER BY seq ASC
         """).fetchall()
 
     conversations = {}
@@ -835,7 +831,7 @@ def conversation_detail(
         rows = conn.execute("""
             SELECT role, body, created_at
             FROM messages WHERE sender=?
-            ORDER BY rowid ASC
+            ORDER BY seq ASC
         """, (phone,)).fetchall()
 
     bubbles = []
