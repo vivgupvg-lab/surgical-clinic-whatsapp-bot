@@ -36,6 +36,18 @@ WA_PHONE_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
 WA_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
 WA_APP_SECRET = os.getenv("WHATSAPP_APP_SECRET", "")
 
+# Receptionist WhatsApp appointment alerts.
+# The template must first be approved in WhatsApp Manager.
+RECEPTIONIST_WHATSAPP_NUMBER = os.getenv(
+    "RECEPTIONIST_WHATSAPP_NUMBER", "919560895604"
+).replace("+", "").replace(" ", "").replace("-", "")
+APPOINTMENT_TEMPLATE_NAME = os.getenv(
+    "APPOINTMENT_TEMPLATE_NAME", "new_appointment_reception"
+)
+APPOINTMENT_TEMPLATE_LANGUAGE = os.getenv(
+    "APPOINTMENT_TEMPLATE_LANGUAGE", "en"
+)
+
 CLINIC_NAME = os.getenv("CLINIC_NAME", "Hospital")
 CLINIC_ADDRESS = os.getenv("CLINIC_ADDRESS", "")
 CLINIC_HOURS = os.getenv("CLINIC_HOURS", "")
@@ -317,6 +329,66 @@ def send_whatsapp(to: str, text: str):
     response.raise_for_status()
 
 
+def send_whatsapp_template(to: str, template_name: str, language: str, body_parameters: list[str]):
+    """Send an approved WhatsApp template to a recipient via Cloud API."""
+    if not WA_TOKEN or not WA_PHONE_ID:
+        raise RuntimeError("WhatsApp credentials are missing; template notification not sent.")
+    if not to or not template_name:
+        raise RuntimeError("Receptionist number or appointment template name is not configured.")
+
+    url = f"https://graph.facebook.com/v22.0/{WA_PHONE_ID}/messages"
+    payload = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "template",
+        "template": {
+            "name": template_name,
+            "language": {"code": language},
+            "components": [{
+                "type": "body",
+                "parameters": [
+                    {"type": "text", "text": str(value)}
+                    for value in body_parameters
+                ],
+            }],
+        },
+    }
+    response = requests.post(
+        url,
+        headers={
+            "Authorization": f"Bearer {WA_TOKEN}",
+            "Content-Type": "application/json",
+        },
+        json=payload,
+        timeout=20,
+    )
+    response.raise_for_status()
+    result = response.json()
+    if result.get("error"):
+        raise RuntimeError(f"WhatsApp template send failed: {result['error']}")
+    return result
+
+
+def notify_receptionist_new_appointment(
+    request_id: int, patient_name: str, patient_phone: str,
+    doctor: str, preferred_datetime: str,
+):
+    """Notify the receptionist after an appointment request is saved."""
+    return send_whatsapp_template(
+        RECEPTIONIST_WHATSAPP_NUMBER,
+        APPOINTMENT_TEMPLATE_NAME,
+        APPOINTMENT_TEMPLATE_LANGUAGE,
+        [
+            patient_name,
+            patient_phone,
+            doctor,
+            preferred_datetime,
+            str(request_id),
+        ],
+    )
+
+
 def verify_signature(raw: bytes, signature: str) -> bool:
     if not WA_APP_SECRET:
         return False
@@ -424,6 +496,23 @@ def appointment_flow(phone: str, text: str):
     if state == "when":
         data["when"] = cleaned
         request_id = save_appointment(phone, data)
+
+        # Notify the receptionist through the approved WhatsApp message template.
+        # A notification failure is logged but does not cancel the patient's request.
+        try:
+            notify_receptionist_new_appointment(
+                request_id=request_id,
+                patient_name=data.get("name", ""),
+                patient_phone=phone,
+                doctor=data.get("doctor", ""),
+                preferred_datetime=data.get("when", ""),
+            )
+        except Exception:
+            log.exception(
+                "Appointment #%s was saved, but the receptionist WhatsApp alert failed",
+                request_id,
+            )
+
         set_session(phone, None, {})
 
         # Fixed acknowledgement template; no AI-generated wording here.
@@ -960,11 +1049,16 @@ async def receive_webhook(request: Request):
 
                 if is_urgent(body):
                     answer = (
-                        "Your symptoms may need urgent assessment. Please do not wait for a "
-                        "WhatsApp reply. Go to the nearest emergency department or call 112 "
-                        "in India now. The hospital team has been alerted.\n\n"
-                        "आपके लक्षणों में तुरंत जांच की जरूरत हो सकती है। WhatsApp पर इंतज़ार "
-                        "न करें। नज़दीकी इमरजेंसी जाएं या भारत में 112 पर कॉल करें।"
+                        "If you need emergency medical services, please do not wait for a "
+                        "WhatsApp reply. Kindly come directly to the Emergency Department "
+                        "at Veda Hospital, or call 8950011000 or 9996784548 for assistance. "
+                        "If you cannot reach the hospital promptly or the situation is "
+                        "life-threatening, call India's emergency number 112.\n\n"
+                        "यदि आपको आपातकालीन चिकित्सा सहायता की आवश्यकता है, तो कृपया WhatsApp "
+                        "पर उत्तर का इंतज़ार न करें। सीधे Veda Hospital के Emergency Department "
+                        "पहुंचें या सहायता के लिए 8950011000 अथवा 9996784548 पर कॉल करें। "
+                        "यदि अस्पताल से तुरंत संपर्क नहीं हो पा रहा है या स्थिति जानलेवा है, "
+                        "तो भारत के आपातकालीन नंबर 112 पर कॉल करें।"
                     )
                     try:
                         notify_staff(
