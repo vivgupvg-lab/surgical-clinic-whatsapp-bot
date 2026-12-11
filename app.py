@@ -444,7 +444,7 @@ def doctor_directory_context():
     doctors = get_active_doctors()
     if not doctors:
         return "No active doctors have been entered in the live database."
-    return "\\n".join(
+    return "\n".join(
         f"Doctor: {d['name']}; Department: {d['department'] or 'Not specified'}; "
         f"Specialty: {d['specialty'] or 'Not specified'}; Qualification: {d['qualification'] or 'Not specified'}; "
         f"Room: {d['room'] or 'Not specified'}; OPD: {d['opd_schedule'] or 'Not published'}; "
@@ -501,10 +501,36 @@ def save_appointment(phone: str, data: dict) -> int:
     return request_id
 
 
+def looks_like_general_hospital_question(text: str) -> bool:
+    """Let hospital questions reach the knowledge base, even during an appointment flow."""
+    value = (text or "").strip().lower()
+    if not value:
+        return False
+    if "?" in value or "？" in value:
+        return True
+    question_phrases = (
+        "what ", "where ", "when ", "how ", "why ", "which ", "who ",
+        "can you", "could you", "do you", "is there", "are there", "tell me",
+        "please explain", "i want to know", "information about", "details about",
+        "fees", "fee", "charges", "cost", "facilities", "facility", "services",
+        "address", "location", "timings", "timing", "opening hours", "working hours",
+        "insurance", "cashless", "mediclaim", "emergency", "icu", "operation theatre",
+        "surgery information", "hospital information", "departments", "opd timings",
+        "क्या", "कैसे", "कहाँ", "कहां", "कब", "कौन", "बताइए", "जानकारी",
+        "सुविधा", "सुविधाएं", "फीस", "चार्ज", "पता", "समय", "बीमा", "इंश्योरेंस",
+    )
+    return any(phrase in value for phrase in question_phrases)
+
+
 def appointment_flow(phone: str, text: str):
     state, data = get_session(phone)
     cleaned = text.strip()
     low = cleaned.lower()
+
+    # An unfinished appointment must not hijack unrelated hospital questions.
+    # Keep the appointment session intact; answer the question through the KB.
+    if state and looks_like_general_hospital_question(cleaned):
+        return None
 
     # Allow a patient to abandon an unfinished request.
     if state and low in ("cancel", "stop", "रद्द", "कैंसल"):
@@ -636,9 +662,9 @@ def ai_reply(phone: str, text: str) -> str:
         model=OPENAI_MODEL,
         instructions=(
             SYSTEM_PROMPT
-            + "\\\\n\\\\nLIVE DOCTOR DIRECTORY FROM THE HOSPITAL DATABASE:\\\\n"
+            + "\n\nLIVE DOCTOR DIRECTORY FROM THE HOSPITAL DATABASE:\n"
             + live_doctors
-            + "\\\\nUse this database as the current source of truth for doctor names, departments, OPD schedules and listed leave dates. Never invent timings or availability. If information is missing or unclear, direct the patient to reception.\\\\n"
+            + "\nUse this database as the current source of truth for doctor names, departments, OPD schedules and listed leave dates. Never invent timings or availability. If information is missing or unclear, direct the patient to reception.\n"
             + "\\n\\nCONVERSATION CONTINUITY: Treat the supplied messages as one "
               "ongoing WhatsApp conversation. Use earlier turns to resolve references "
               "such as 'it', 'that', 'there', 'the doctor', or 'the procedure'. "
