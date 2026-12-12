@@ -220,24 +220,65 @@ def remember_assistant_message(phone: str, body: str):
 
 
 def get_conversation_history(phone: str, limit: int = 20):
-    """Return recent user and assistant turns in chronological order."""
+    """Return recent turns from the current conversation only."""
     with db() as conn:
         rows = conn.execute(
             """SELECT role, body FROM messages
                WHERE sender = ?
+                 AND seq > COALESCE((
+                     SELECT MAX(seq) FROM messages
+                     WHERE sender = ? AND role = 'system'
+                       AND body = '__CONVERSATION_RESET__'
+                 ), 0)
                ORDER BY seq DESC
                LIMIT ?""",
-            (phone, limit),
+            (phone, phone, limit),
         ).fetchall()
     return [
         {"role": row["role"], "content": row["body"]}
         for row in reversed(rows)
-        if row["body"]
+        if row["body"] and row["role"] in ("user", "assistant")
     ]
 
 
-# A new WhatsApp conversation begins after 24 hours without a patient message.
-WELCOME_INACTIVITY_HOURS = 24
+def is_new_conversation(phone: str) -> bool:
+    """A conversation is new only on first contact or after the patient typed EXIT."""
+    with db() as conn:
+        row = conn.execute(
+            """SELECT role, body FROM messages
+               WHERE sender = ? ORDER BY seq DESC LIMIT 1""",
+            (phone,),
+        ).fetchone()
+    return (
+        row is None
+        or (row["role"] == "system" and row["body"] == "__CONVERSATION_CLOSED__")
+    )
+
+
+def mark_conversation_reset(phone: str):
+    """Start a clean context window without deleting the stored conversation record."""
+    with db() as conn:
+        latest = conn.execute(
+            """SELECT role, body FROM messages
+               WHERE sender = ? ORDER BY seq DESC LIMIT 1""",
+            (phone,),
+        ).fetchone()
+        if latest and latest["role"] == "system" and latest["body"] == "__CONVERSATION_CLOSED__":
+            conn.execute(
+                """INSERT INTO messages (message_id, sender, body, created_at, role)
+                   VALUES (?, ?, '__CONVERSATION_RESET__', ?, 'system')""",
+                ("system-" + uuid.uuid4().hex, phone, datetime.now(timezone.utc).isoformat()),
+            )
+
+
+def mark_conversation_closed(phone: str):
+    """Mark the conversation closed while retaining its transcript for staff review."""
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO messages (message_id, sender, body, created_at, role)
+               VALUES (?, ?, '__CONVERSATION_CLOSED__', ?, 'system')""",
+            ("system-" + uuid.uuid4().hex, phone, datetime.now(timezone.utc).isoformat()),
+        )
 
 WELCOME_MESSAGE = """🙏 Namaste and welcome to Veda Hospital!
 
@@ -259,32 +300,10 @@ A small note: I am an AI assistant, not a doctor. I cannot diagnose conditions o
 
 नमस्कार! Veda Hospital में आपका स्वागत है। आप मुझसे हिंदी, English या Hinglish में बात कर सकते हैं। अस्पताल की जानकारी, डॉक्टरों, OPD, अपॉइंटमेंट और सामान्य प्रश्नों में मैं आपकी सहायता कर सकता/सकती हूँ।
 
-Veda Hospital – Your Health, Our Priority. ❤️"""
+To end this conversation at any time, simply type EXIT. You can start a new conversation whenever you need assistance again.
 
+Veda Hospital – Your Health, Our Priority."""
 
-def is_new_conversation(phone: str, inactivity_hours: int = WELCOME_INACTIVITY_HOURS) -> bool:
-    """Return True if this is the first patient message or follows 24h of inactivity."""
-    with db() as conn:
-        row = conn.execute(
-            """SELECT created_at FROM messages
-               WHERE sender = ? AND role = 'user'
-               ORDER BY seq DESC LIMIT 1""",
-            (phone,),
-        ).fetchone()
-
-    if not row or not row["created_at"]:
-        return True
-
-    try:
-        last_message_at = datetime.fromisoformat(row["created_at"])
-        if last_message_at.tzinfo is None:
-            last_message_at = last_message_at.replace(tzinfo=timezone.utc)
-        elapsed = datetime.now(timezone.utc) - last_message_at.astimezone(timezone.utc)
-        return elapsed >= timedelta(hours=inactivity_hours)
-    except (TypeError, ValueError):
-        # If an old timestamp cannot be interpreted safely, do not interrupt
-        # an ongoing conversation with an unexpected welcome message.
-        return False
 
 
 def get_session(phone: str):
@@ -762,7 +781,7 @@ def conversation_dashboard(
         rows = conn.execute("""
             SELECT sender, role, body, created_at
             FROM messages
-            WHERE sender IS NOT NULL AND sender != ''
+            WHERE sender IS NOT NULL AND sender != '' AND role IN ('user', 'assistant')
             ORDER BY seq ASC
         """).fetchall()
 
@@ -856,7 +875,7 @@ def conversation_detail(
     with db() as conn:
         rows = conn.execute("""
             SELECT role, body, created_at
-            FROM messages WHERE sender=?
+            FROM messages WHERE sender=? AND role IN ('user', 'assistant')
             ORDER BY seq ASC
         """, (phone,)).fetchall()
 
@@ -1217,9 +1236,12 @@ async def receive_webhook(request: Request):
                     message.get("text", {}).get("body", "")
                     if msg_type == "text" else ""
                 )
-                # Check before saving this message, otherwise it would appear
-                # to be the latest patient message and hide the 24h gap.
+                # EXIT closes the current conversation. The next patient message
+                # starts a fresh context and receives the welcome message again.
+                exit_command = bool(body) and body.strip().casefold() == "exit"
                 new_conversation = bool(body) and is_new_conversation(sender)
+                if new_conversation and not exit_command:
+                    mark_conversation_reset(sender)
                 remember_message(
                     msg_id, sender, body or f"[{msg_type or 'unknown'}]"
                 )
@@ -1231,7 +1253,16 @@ async def receive_webhook(request: Request):
                     )
                     continue
 
-                if is_urgent(body):
+                if exit_command:
+                    # End the active conversation and abandon any unfinished appointment flow.
+                    set_session(sender, None, {})
+                    answer = (
+                        "Thank you for contacting Veda Hospital. This conversation has now ended. "
+                        "If you need assistance again, simply send us a new message. Take care!\n\n"
+                        "Veda Hospital से संपर्क करने के लिए धन्यवाद। यह बातचीत समाप्त हो गई है। "
+                        "यदि आपको दोबारा सहायता चाहिए, तो हमें नया संदेश भेजें। धन्यवाद!"
+                    )
+                elif is_urgent(body):
                     # Fixed, hospital-approved emergency wording. Do not generate this with AI.
                     answer = (
                         "Your symptoms may require urgent medical attention. Please do not "
@@ -1263,10 +1294,9 @@ async def receive_webhook(request: Request):
                             "Please try again or contact the hospital reception."
                         )
 
-                    # Send the welcome once at the start of a new conversation.
-                    # Urgent messages bypass the welcome so emergency guidance
-                    # is never delayed or pushed below introductory text.
-                    if new_conversation:
+                    # Send the welcome at first contact and after an explicit EXIT.
+                    # Urgent messages bypass the welcome so emergency guidance is immediate.
+                    if new_conversation and not exit_command:
                         answer = WELCOME_MESSAGE + "\n\n" + answer
 
                 try:
@@ -1275,6 +1305,8 @@ async def receive_webhook(request: Request):
                     # Save only after the send call succeeds, so future turns
                     # receive the actual assistant response in their history.
                     remember_assistant_message(sender, outgoing)
+                    if exit_command:
+                        mark_conversation_closed(sender)
                 except Exception:
                     log.exception("Failed to send or save WhatsApp reply")
 
