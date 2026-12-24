@@ -80,26 +80,6 @@ SCOPE:
 - If information is not present in approved hospital documents, say that staff will clarify.
   Do not invent fees, timings, protocols, doctor availability, or outcomes.
 
-APPOINTMENT OFFER BEHAVIOUR:
-- When a patient asks about a disease, symptoms, or treatment, answer the question first
-  using the approved knowledge base, within the medical-safety rules below.
-- If a consultation may be appropriate, make at most one gentle, neutral offer in that
-  conversation: "Would you like a consultation regarding this condition? I can help you
-  request an appointment."
-- Do not proactively recommend Dr. Vivek Gupta or any other individual doctor.
-- Do not include any doctor's OPD days, timings, schedule, or availability when making
-  this general consultation offer.
-- Do not repeat the consultation offer if it has already been made and the patient has
-  not expressed interest. If the patient declines or ignores it, continue helping without
-  repeating the offer unless the patient later asks about booking.
-- Give a doctor's name or OPD schedule only when the patient specifically asks for that
-  doctor, asks which doctor/department to consult, or when the information is needed to
-  complete an appointment request.
-- If the patient agrees to a consultation, use the existing appointment-request workflow.
-  Do not assume the patient wants Dr. Vivek Gupta; ask their preferred doctor if needed.
-- Appointment requests are requests only, not confirmed bookings. Do not imply that a
-  slot is booked until hospital staff confirms it.
-
 MEDICAL SAFETY:
 - Do not diagnose, prescribe, recommend starting/stopping/changing medicines, or provide
   individualised treatment decisions.
@@ -704,7 +684,6 @@ def ai_reply(phone: str, text: str) -> str:
             + "\n\nLIVE DOCTOR DIRECTORY FROM THE HOSPITAL DATABASE:\n"
             + live_doctors
             + "\nUse this database as the current source of truth for doctor names, departments, OPD schedules and listed leave dates. Never invent timings or availability. If information is missing or unclear, direct the patient to reception.\n"
-            + "IMPORTANT: The live doctor directory is a factual lookup source, not a prompt to promote or recommend a doctor. Do not volunteer Dr. Vivek Gupta's name or any OPD schedule when offering a general consultation. Only retrieve or state doctor names/schedules when the patient asks for them or they are needed to process the patient's appointment preference.\n"
             + "\\n\\nCONVERSATION CONTINUITY: Treat the supplied messages as one "
               "ongoing WhatsApp conversation. Use earlier turns to resolve references "
               "such as 'it', 'that', 'there', 'the doctor', or 'the procedure'. "
@@ -721,17 +700,69 @@ def ai_reply(phone: str, text: str) -> str:
 
 
 def is_urgent(text: str) -> bool:
+    """Deterministic safety fallback used if AI triage is unavailable."""
     terms = [
-        "chest pain", "can't breathe", "cannot breathe", "breathlessness",
-        "heavy bleeding", "unconscious", "fainted", "stroke", "severe allergic",
+        "emergency", "urgent", "ambulance", "heart attack", "chest pain",
+        "can't breathe", "cannot breathe", "difficulty breathing", "shortness of breath",
+        "breathlessness", "heavy bleeding", "bleeding heavily", "unconscious",
+        "not responding", "fainted", "fainting", "seizure", "convulsion", "stroke",
+        "face drooping", "one side weak", "slurred speech", "severe allergic",
+        "anaphylaxis", "swelling of tongue", "swelling of throat", "overdose",
+        "poisoning", "suicide", "self harm", "severe injury", "major accident",
         "high fever after surgery", "severe abdominal pain", "extreme abdominal pain",
         "unbearable abdominal pain", "sudden severe abdominal pain", "severe stomach pain",
         "unbearable stomach pain", "severe belly pain", "पेट में तेज दर्द",
-        "पेट में बहुत तेज दर्द", "पेट में असहनीय दर्द",
-        "बहुत खून", "सांस नहीं", "सीने में दर्द", "बेहोश", "तेज बुखार",
+        "पेट में बहुत तेज दर्द", "पेट में असहनीय दर्द", "बहुत खून", "सांस नहीं",
+        "सांस लेने में तकलीफ", "सीने में दर्द", "बेहोश", "दौरा", "लकवा",
+        "अचानक कमजोरी", "जहर", "जहर खा लिया", "खून बह रहा", "बहुत तेज दर्द",
+        "एक्सीडेंट", "दुर्घटना", "इमरजेंसी", "आपातकाल", "अस्पताल जल्दी",
     ]
-    lowered = text.lower()
+    lowered = (text or "").casefold()
     return any(term in lowered for term in terms)
+
+
+def classify_emergency(text: str) -> bool:
+    """Independent semantic emergency screen; runs before appointments and normal AI.
+
+    The classifier is deliberately conservative: uncertainty means URGENT.
+    If the model is unavailable, use the deterministic safety fallback.
+    """
+    if not client:
+        return is_urgent(text)
+
+    try:
+        response = client.responses.create(
+            model=OPENAI_MODEL,
+            instructions=(
+                "You are a conservative emergency-safety classifier for a hospital WhatsApp inbox. "
+                "Classify the patient's message by meaning, not by exact keywords. Understand English, "
+                "Hindi, Hinglish, spelling errors, colloquial descriptions, indirect descriptions, and "
+                "short messages. Return exactly one word: URGENT or NOT_URGENT.\n"
+                "URGENT includes any possible time-critical threat or request for immediate help: "
+                "chest pain, breathing difficulty, collapse/fainting/unconsciousness, stroke symptoms, "
+                "seizures, severe bleeding, severe allergic reaction, poisoning/overdose, major trauma, "
+                "suicidal intent/self-harm, severe sudden or worsening pain, serious postoperative "
+                "deterioration, pregnancy emergencies, or a patient/caregiver saying they need emergency "
+                "help, an ambulance, or immediate hospital care. Also classify as URGENT when the "
+                "description is ambiguous but could reasonably indicate a medical emergency. Do not "
+                "diagnose. A routine appointment, general question, or educational use of a medical term "
+                "without a current patient emergency is NOT_URGENT. When in doubt, choose URGENT."
+            ),
+            input=(text or "")[:3000],
+            max_output_tokens=10,
+            timeout=12,
+        )
+        label = (response.output_text or "").strip().upper().replace(".", "")
+        first_token = label.split()[0] if label.split() else ""
+        if first_token == "URGENT":
+            return True
+        if first_token == "NOT_URGENT":
+            return False
+        log.warning("Emergency classifier returned an unclear label; using safety fallback")
+    except Exception:
+        log.exception("Emergency classifier failed; using deterministic safety fallback")
+
+    return is_urgent(text)
 
 
 # ---------------------------------------------------------------------------
@@ -1274,6 +1305,10 @@ async def receive_webhook(request: Request):
                     )
                     continue
 
+                # Run independent semantic emergency triage before appointment handling or AI.
+                # EXIT remains an explicit conversation-control command, not a clinical message.
+                urgent_message = False if exit_command else classify_emergency(body)
+
                 if exit_command:
                     # End the active conversation and abandon any unfinished appointment flow.
                     set_session(sender, None, {})
@@ -1283,15 +1318,17 @@ async def receive_webhook(request: Request):
                         "Veda Hospital से संपर्क करने के लिए धन्यवाद। यह बातचीत समाप्त हो गई है। "
                         "यदि आपको दोबारा सहायता चाहिए, तो हमें नया संदेश भेजें। धन्यवाद!"
                     )
-                elif is_urgent(body):
-                    # Fixed, hospital-approved emergency wording. Do not generate this with AI.
+                elif urgent_message:
+                    # Fixed, hospital-approved emergency wording. Never send urgent messages to normal AI.
                     answer = (
-                        "If you are experiencing a medical emergency, please come immediately "
-                        "to the Veda Hospital Emergency Department. Call 8950011000 or "
-                        "9996784548. If you are unable to reach the hospital, call 112.\\n\\n"
-                        "यदि आपको कोई मेडिकल इमरजेंसी है, तो कृपया तुरंत Veda Hospital के "
-                        "Emergency Department में आएँ। 8950011000 या 9996784548 पर कॉल करें। "
-                        "यदि अस्पताल से संपर्क नहीं हो पा रहा है, तो 112 पर कॉल करें।"
+                        "Your symptoms may require urgent medical attention. Please do not "
+                        "wait for a WhatsApp reply. Proceed immediately to the Emergency "
+                        "Department at Veda Hospital, or call 8950011000 or 9996784548 for "
+                        "assistance. If you cannot reach the hospital promptly, call 112.\n\n"
+                        "आपके लक्षणों में तुरंत चिकित्सा सहायता की आवश्यकता हो सकती है। कृपया "
+                        "WhatsApp पर जवाब का इंतज़ार न करें। तुरंत Veda Hospital के Emergency "
+                        "Department पहुँचें या सहायता के लिए 8950011000 अथवा 9996784548 पर "
+                        "कॉल करें। यदि अस्पताल से तुरंत संपर्क नहीं हो पाता है, तो 112 पर कॉल करें।"
                     )
                     try:
                         notify_staff(
