@@ -84,12 +84,12 @@ MEDICAL SAFETY:
 - Do not diagnose, prescribe, recommend starting/stopping/changing medicines, or provide
   individualised treatment decisions.
 - Do not interpret reports as a substitute for the treating clinician.
-- For potentially urgent symptoms (severe breathing difficulty, chest pain, fainting,
-  heavy bleeding, rapidly worsening condition, severe allergic reaction, stroke symptoms,
-  severe postoperative pain with fever or confusion), tell the patient not to wait for
-  WhatsApp: seek emergency medical care immediately / call local emergency services.
-  In India, 112 is the national emergency number. Also flag for human follow-up.
-- Do not delay emergency care while collecting details.
+- For ANY potentially urgent or emergency situation, use ONLY the hospital-approved
+  emergency message defined in EMERGENCY_MESSAGE below. Do not generate alternative
+  wording such as “seek emergency care”, “call local emergency services”, or a standalone
+  “call 112” instruction. Do not add generic emergency disclaimers to ordinary replies.
+  The dedicated webhook emergency pathway sends this exact message and alerts staff.
+- Do not delay urgent care while collecting details; do not ask follow-up questions first.
 - For wound photos, reports, or sensitive details, invite the patient to contact the
   hospital securely or speak to staff; do not make a definitive diagnosis from them.
 - Never promise confidentiality beyond the hospital's published privacy policy.
@@ -280,6 +280,15 @@ def mark_conversation_closed(phone: str):
             ("system-" + uuid.uuid4().hex, phone, datetime.now(timezone.utc).isoformat()),
         )
 
+EMERGENCY_MESSAGE = (
+    "If you are experiencing a medical emergency, please come immediately to the "
+    "Veda Hospital Emergency Department. Call 8950011000 or 9996784548. "
+    "If you are unable to reach the hospital, call 112.\n\n"
+    "यदि आपको कोई मेडिकल इमरजेंसी है, तो कृपया तुरंत Veda Hospital के Emergency "
+    "Department में आएँ। 8950011000 या 9996784548 पर कॉल करें। यदि आप अस्पताल से "
+    "संपर्क नहीं कर पा रहे हैं, तो 112 पर कॉल करें।"
+)
+
 WELCOME_MESSAGE = """🙏 Namaste and welcome to Veda Hospital!
 
 Thank you for contacting us. We are delighted to assist you.
@@ -296,7 +305,7 @@ I can communicate in English, हिंदी or Hinglish.
 
 If I don't have the right information, I will direct you to our hospital team.
 
-A small note: I am an AI assistant, not a doctor. I cannot diagnose conditions or prescribe medicines. For medical emergencies, please seek emergency care immediately.
+A small note: I am an AI assistant, not a doctor. I cannot diagnose conditions or prescribe medicines. If you describe a possible medical emergency, I will provide Veda Hospital's emergency instructions.
 
 नमस्कार! Veda Hospital में आपका स्वागत है। आप मुझसे हिंदी, English या Hinglish में बात कर सकते हैं। अस्पताल की जानकारी, डॉक्टरों, OPD, अपॉइंटमेंट और सामान्य प्रश्नों में मैं आपकी सहायता कर सकता/सकती हूँ।
 
@@ -1320,16 +1329,7 @@ async def receive_webhook(request: Request):
                     )
                 elif urgent_message:
                     # Fixed, hospital-approved emergency wording. Never send urgent messages to normal AI.
-                    answer = (
-                        "Your symptoms may require urgent medical attention. Please do not "
-                        "wait for a WhatsApp reply. Proceed immediately to the Emergency "
-                        "Department at Veda Hospital, or call 8950011000 or 9996784548 for "
-                        "assistance. If you cannot reach the hospital promptly, call 112.\n\n"
-                        "आपके लक्षणों में तुरंत चिकित्सा सहायता की आवश्यकता हो सकती है। कृपया "
-                        "WhatsApp पर जवाब का इंतज़ार न करें। तुरंत Veda Hospital के Emergency "
-                        "Department पहुँचें या सहायता के लिए 8950011000 अथवा 9996784548 पर "
-                        "कॉल करें। यदि अस्पताल से तुरंत संपर्क नहीं हो पाता है, तो 112 पर कॉल करें।"
-                    )
+                    answer = EMERGENCY_MESSAGE
                     try:
                         notify_staff(
                             "Urgent patient message - immediate human review",
